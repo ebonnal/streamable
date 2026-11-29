@@ -27,7 +27,7 @@ from streamable import stream
 
 ## 3. init
 
-Create a `stream[T]` from an `Iterable[T]` or `AsyncIterable[T]`:
+Create a `stream[T]` from an `Iterable[T]` or `AsyncIterable[T]` (or [a function](#function-as-source)):
 
 ```python
 ints: stream[int] = stream(range(10))
@@ -90,21 +90,17 @@ A `stream[T]` is `Iterable[T]` and `AsyncIterable[T]`:
 
 # operations ([docs](https://streamable.readthedocs.io/))
 
-- mapping
-    - [`.map`](#-map)
-    - [`.do`](#-do)
-- (un)grouping
-    - [`.group`](#-group)
-    - [`.flatten`](#-flatten)
-- filtering
-    - [`.filter`](#-filter)
-    - [`.take`](#-take)
-    - [`.skip`](#-skip)
-- control
-    - [`.catch`](#-catch)
-    - [`.throttle`](#-throttle)
-    - [`.buffer`](#-buffer)
-    - [`.observe`](#-observe)
+- [`.map`](#-map): (concurrent) transformations
+- [`.do`](#-do): (concurrent) side effects
+- [`.group`](#-group): batching (by key, within a time window)
+- [`.flatten`](#-flatten): (concurrent) un-batching
+- [`.filter`](#-filter): element selection
+- [`.take`](#-take): restrict to leading elements
+- [`.skip`](#-skip): ignore leading elements
+- [`.catch`](#-catch): error handling
+- [`.throttle`](#-throttle): rate limiting
+- [`.buffer`](#-buffer): background pre-fetch
+- [`.observe`](#-observe): iteration progress monitoring
 
 ## ▼ `.map`
 
