@@ -1,6 +1,8 @@
+> **This library is human-implemented**, AI is only used for bug-hunting, mechanical edits and line completion.
+
 # ༄ `streamable`
 
-> sync/async concurrent iterable streams
+## sync/async concurrent iterable streams
 
 `stream[T]` wraps any `Iterable[T]` or `AsyncIterable[T]` with a lazy fluent interface covering concurrency, batching, buffering, rate limiting, progress observation, and error handling.
 
