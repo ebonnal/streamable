@@ -40,6 +40,8 @@ ints: stream[int] = stream(range(10))
 Chain lazy operations (accepting sync and async functions):
 
 ```python
+# sync GET
+
 import logging
 from datetime import timedelta
 from httpx import HTTPStatusError, Response, get
@@ -53,6 +55,25 @@ pokemons: stream[str] = (
     .catch(HTTPStatusError, do=logging.warning)
     .map(lambda poke: poke.json()["name"])
 )
+```
+
+```python
+# async GET
+
+import logging
+from datetime import timedelta
+from httpx import AsyncClient, HTTPStatusError, Response
+
+async with AsyncClient() as async_http:
+    pokemons: stream[str] = (
+        stream(range(10))
+        .map(lambda i: f"https://pokeapi.co/api/v2/pokemon-species/{i}")
+        .throttle(5, per=timedelta(seconds=1))
+        .map(async_http.get, concurrency=2)
+        .do(Response.raise_for_status)
+        .catch(HTTPStatusError, do=logging.warning)
+        .map(lambda poke: poke.json()["name"])
+    )
 ```
 
 Each operation returns a new `stream`, and source elements are processed on-the-fly during iteration.
