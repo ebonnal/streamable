@@ -10,4 +10,5 @@
 - [API reference](https://streamable.readthedocs.io/)
 - [README](https://raw.githubusercontent.com/ebonnal/streamable/main/README.md)
 - [CHANGELOG](https://raw.githubusercontent.com/ebonnal/streamable/main/CHANGELOG.md)
+- [Recipes](https://raw.githubusercontent.com/ebonnal/streamable/main/docs/recipes.md): rate-limited API extract into data lakehouse
 

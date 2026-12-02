@@ -93,7 +93,7 @@ A `stream[T]` is `Iterable[T]` and `AsyncIterable[T]`:
 
 # core principles
 
-***focused***: A `stream` exposes operations to manipulate its elements, but its source/consumption and retries are not its responsibility. It's meant to be combined with dedicated builtins and libraries: e.g. collect via `list`/`set`, reduce via `functools.reduce`, retry via `tenacity`, read/write via `pyarrow`, `psycopg`, `boto3`, `dlt`: check the [ETL example](#eg-etl-via-dlt).
+***focused***: A `stream` exposes operations to manipulate its elements, but its source/consumption and retries are not its responsibility. It's meant to be combined with dedicated builtins and libraries: e.g. collect via `list`/`set`, reduce via `functools.reduce`, retry via `tenacity`, read/write via `pyarrow`, `psycopg`, `boto3`, `dlt`: check the [recipes](https://streamable.readthedocs.io/en/latest/recipes.html).
 
 ***sync/async***:
 
@@ -484,6 +484,24 @@ observed_ints = stream(range(10)).observe("ints", do=print)
 
 # ••• other notes
 
+## function as source
+
+A `stream` can also be instantiated from a function (sync or async) that will be called sequentially to get the next element, until it raises `StopIteration` (or `StopAsyncIteration` if async).
+
+e.g. stream from a `Queue`:
+
+```python
+from queue import Queue
+# or from asyncio import Queue
+
+ints_queue: Queue[int] = ...
+ints: stream[int] = stream(ints_queue.get)
+```
+
+To stop on a sentinel value, either:
+- add `.take(until=lambda _: _ is sentinel)`
+- or use `stream(iter(ints_queue.get, sentinel))` (sync only)
+
 ## `+` concatenation
 
 Concatenate a stream with another iterable:
@@ -507,9 +525,7 @@ dicts: stream[dict[str, str]] = (
 )
 ```
 
-## consumption helpers
-
-### `.__call__` a stream
+## `.__call__` a stream
 
 Iterate as an `Iterable` until exhaustion, without collecting its elements:
 
@@ -522,7 +538,7 @@ pipeline()
 assert state == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 ```
 
-### `await` a stream
+## `await` a stream
 
 Iterate as an `AsyncIterable` until exhaustion, without collecting its elements:
 
@@ -535,7 +551,7 @@ await pipeline
 assert state == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 ```
 
-### `.pipe`
+## `.pipe`
 
 Apply a callable, passing the stream as first argument, followed by the provided `*args` and `**kwargs`:
 
@@ -545,24 +561,6 @@ import polars as pl
 pokemons: stream[str] = ...
 pokemons.pipe(pl.DataFrame, schema=["name"]).write_csv("pokemons.csv")
 ```
-
-## function as source
-
-A `stream` can also be instantiated from a function (sync or async) that will be called sequentially to get the next element, until it raises `StopIteration` (or `StopAsyncIteration` if async).
-
-e.g. stream from a `Queue`:
-
-```python
-from queue import Queue
-# or from asyncio import Queue
-
-ints_queue: Queue[int] = ...
-ints: stream[int] = stream(ints_queue.get)
-```
-
-To stop on a sentinel value, either:
-- add `.take(until=lambda _: _ is sentinel)`
-- or use `stream(iter(ints_queue.get, sentinel))` (sync only)
 
 ## starmap
 
@@ -675,65 +673,21 @@ finally:
     # these 4 tasks are done/cancelled
 ```
 
-## e.g. ETL via [`dlt`](https://github.com/dlt-hub/dlt)
+# recipes
 
-A `stream` is an expressive way to declare a `dlt.resource`:
+Check [recipes](https://streamable.readthedocs.io/en/latest/recipes.html) for use case patterns:
+- [*rate-limited API extract into data lakehouse*](https://streamable.readthedocs.io/en/latest/recipes.html#rate-limited-api-extract-into-data-lakehouse): [`streamable`](https://github.com/ebonnal/streamable) + [`dlt`](https://github.com/dlt-hub/dlt) + [`httpx`](https://github.com/encode/httpx) + [`tenacity`](https://github.com/jd/tenacity)
 
-```python
-from datetime import timedelta
-from http import HTTPStatus
-from itertools import count
-import dlt
-import httpx
-from httpx import Response, HTTPStatusError, TransportError
-from dlt.destinations import filesystem
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_random_exponential
-from streamable import stream
+# ⭐ mentions
 
-def not_found(e: HTTPStatusError) -> bool:
-    return e.response.status_code == HTTPStatus.NOT_FOUND
+lists
+  - [Top 10 Python libraries of 2024, from Tryolabs](https://tryolabs.com/blog/top-python-libraries-2024#top-10---general-use) ([LinkedIn](https://www.linkedin.com/posts/tryolabs_top-python-libraries-2024-activity-7273052840984539137-bcGs?utm_source=share&utm_medium=member_desktop), [Reddit](https://www.reddit.com/r/Python/comments/1hbs4t8/the_handpicked_selection_of_the_best_python/))
 
-retrying = retry(
-    retry=retry_if_exception_type(TransportError),
-    wait=wait_random_exponential(max=8),
-    stop=stop_after_attempt(5),
-    reraise=True,
-)
+news
+  - [v1.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1fp38jd/streamable_streamlike_manipulation_of_iterables/)
+  - [PyCoder’s weekly](https://pycoders.com/issues/651) x [Real Python](https://realpython.com/)
+  - [`@PythonHub`'s tweet](https://x.com/PythonHub/status/1842886311369142713)
+  - [v2.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1rju5kh/streamable_syncasync_iterable_streams_for_python/)
 
-@dlt.resource
-def pokemons(http_client: httpx.Client, concurrency: int, per_second: int) -> stream[dict]:
-    """Ingest Pokémons from the PokéAPI, retry network errors, stop on first 404."""
-    return (
-        stream(count(1))
-        .map(lambda i: f"https://pokeapi.co/api/v2/pokemon-species/{i}")
-        .throttle(per_second, per=timedelta(seconds=1))
-        .map(retrying(http_client.get), concurrency=concurrency)
-        .do(Response.raise_for_status)
-        .catch(HTTPStatusError, where=not_found, stop=True)
-        .map(Response.json)
-        .observe("pokemons")
-    )
-
-# Write to a partitioned Delta Lake table, chunk by chunk on-the-fly.
-with httpx.Client() as http_client:
-    dlt.pipeline(
-        pipeline_name="ingest_pokeapi",
-        destination=filesystem("deltalake"),
-        dataset_name="pokeapi",
-    ).run(
-        pokemons(http_client, concurrency=8, per_second=32),
-        table_format="delta",
-        write_disposition='merge',
-        columns={
-            "id": {"primary_key": True},
-            "color__name": {"partition": True},
-        },
-    )
-```
-
-# ⭐ links
-
-- [Top 10 Python libraries of 2024, from Tryolabs](https://tryolabs.com/blog/top-python-libraries-2024#top-10---general-use) ([LinkedIn](https://www.linkedin.com/posts/tryolabs_top-python-libraries-2024-activity-7273052840984539137-bcGs?utm_source=share&utm_medium=member_desktop), [Reddit](https://www.reddit.com/r/Python/comments/1hbs4t8/the_handpicked_selection_of_the_best_python/))
-- [PyCoder’s weekly](https://pycoders.com/issues/651) x [Real Python](https://realpython.com/)
-- [@PythonHub's tweet](https://x.com/PythonHub/status/1842886311369142713)
-- [Reddit v1.0.0 showcase](https://www.reddit.com/r/Python/comments/1fp38jd/streamable_streamlike_manipulation_of_iterables/)
+blogs
+  - [༄ streamable: if Python's stdlib got sync/async concurrent iterable streams](https://dev.to/ebonnal/streamable-if-pythons-stdlib-got-syncasync-concurrent-iterable-streams-15ol)

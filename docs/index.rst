@@ -6,6 +6,7 @@ API Reference
 
    API Reference <self>
    README <readme>
+   Recipes <recipes>
 
 ༄ ``streamable``
 ^^^^^^^^^^^^^^^^^^^
