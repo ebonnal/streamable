@@ -12,7 +12,6 @@ from typing import (
     Type,
     TypeVar,
     Union,
-    cast,
 )
 
 from streamable import _iterators
@@ -107,7 +106,7 @@ def map(
     else:
         return _iterators.ConcurrentMapIterator(
             upstream,
-            cast(Callable[[T], U], into),
+            into,
             concurrency=concurrency,
             as_completed=as_completed,
         )
