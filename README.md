@@ -37,11 +37,9 @@ ints: stream[int] = stream(range(10))
 
 ## 4. operate
 
-Chain lazy operations (accepting sync and async functions):
+Chain lazy operations:
 
 ```python
-# sync GET
-
 import logging
 from datetime import timedelta
 from httpx import HTTPStatusError, Response, get
@@ -50,30 +48,11 @@ pokemons: stream[str] = (
     stream(range(10))
     .map(lambda i: f"https://pokeapi.co/api/v2/pokemon-species/{i}")
     .throttle(5, per=timedelta(seconds=1))
-    .map(get, concurrency=2)
+    .map(get, concurrency=2)  # or an httpx.AsyncClient()'s get
     .do(Response.raise_for_status)
     .catch(HTTPStatusError, do=logging.warning)
     .map(lambda poke: poke.json()["name"])
 )
-```
-
-```python
-# async GET
-
-import logging
-from datetime import timedelta
-from httpx import AsyncClient, HTTPStatusError, Response
-
-async with AsyncClient() as async_http:
-    pokemons: stream[str] = (
-        stream(range(10))
-        .map(lambda i: f"https://pokeapi.co/api/v2/pokemon-species/{i}")
-        .throttle(5, per=timedelta(seconds=1))
-        .map(async_http.get, concurrency=2)
-        .do(Response.raise_for_status)
-        .catch(HTTPStatusError, do=logging.warning)
-        .map(lambda poke: poke.json()["name"])
-    )
 ```
 
 Each operation returns a new `stream`, and source elements are processed on-the-fly during iteration.
@@ -678,16 +657,11 @@ finally:
 Check [recipes](https://streamable.readthedocs.io/en/latest/recipes.html) for use case patterns:
 - [*rate-limited API extract into data lakehouse*](https://streamable.readthedocs.io/en/latest/recipes.html#rate-limited-api-extract-into-data-lakehouse): [`streamable`](https://github.com/ebonnal/streamable) + [`dlt`](https://github.com/dlt-hub/dlt) + [`httpx`](https://github.com/encode/httpx) + [`tenacity`](https://github.com/jd/tenacity)
 
-# ⭐ mentions
+# mentions
 
-lists
-  - [Top 10 Python libraries of 2024, from Tryolabs](https://tryolabs.com/blog/top-python-libraries-2024#top-10---general-use) ([LinkedIn](https://www.linkedin.com/posts/tryolabs_top-python-libraries-2024-activity-7273052840984539137-bcGs?utm_source=share&utm_medium=member_desktop), [Reddit](https://www.reddit.com/r/Python/comments/1hbs4t8/the_handpicked_selection_of_the_best_python/))
-
-news
-  - [v1.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1fp38jd/streamable_streamlike_manipulation_of_iterables/)
-  - [PyCoder’s weekly](https://pycoders.com/issues/651) x [Real Python](https://realpython.com/)
-  - [`@PythonHub`'s tweet](https://x.com/PythonHub/status/1842886311369142713)
-  - [v2.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1rju5kh/streamable_syncasync_iterable_streams_for_python/)
-
-blogs
-  - [༄ streamable: if Python's stdlib got sync/async concurrent iterable streams](https://dev.to/ebonnal/streamable-if-pythons-stdlib-got-syncasync-concurrent-iterable-streams-15ol)
+- [Top 10 Python libraries of 2024, from Tryolabs](https://tryolabs.com/blog/top-python-libraries-2024#top-10---general-use) ([LinkedIn](https://www.linkedin.com/posts/tryolabs_top-python-libraries-2024-activity-7273052840984539137-bcGs?utm_source=share&utm_medium=member_desktop), [Reddit](https://www.reddit.com/r/Python/comments/1hbs4t8/the_handpicked_selection_of_the_best_python/))
+- news: [PyCoder’s weekly](https://pycoders.com/issues/651) x [Real Python](https://realpython.com/)
+- news: [`@PythonHub`'s tweet](https://x.com/PythonHub/status/1842886311369142713)
+- reddit: [v1.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1fp38jd/streamable_streamlike_manipulation_of_iterables/)
+- reddit: [v2.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1rju5kh/streamable_syncasync_iterable_streams_for_python/)
+- blog: [༄ streamable: if Python's stdlib got sync/async concurrent iterable streams](https://dev.to/ebonnal/streamable-if-pythons-stdlib-got-syncasync-concurrent-iterable-streams-15ol)
