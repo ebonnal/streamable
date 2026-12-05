@@ -10,8 +10,8 @@ from typing import Any, Callable, Iterable, List, Optional, Type
 import pytest
 
 from streamable import stream
-from streamable._aiterators import _PullerBasedAsyncIterator
-from streamable._iterators import _PullerBasedIterator
+from streamable._async._concurrent import _PullerBasedAsyncIterator
+from streamable._sync._concurrent import _PullerBasedIterator
 from streamable._tools._func import asyncify
 from tests.tools.error import TestBaseError
 from tests.tools.func import (

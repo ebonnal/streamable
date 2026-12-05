@@ -17,7 +17,9 @@ from typing import (
 
 import pytest
 
-from streamable import _aiterators, _iterators, stream
+from streamable import stream
+from streamable._async._concurrent import _Puller as _AsyncPuller
+from streamable._sync._concurrent import _Puller as _SyncPuller
 from tests.tools.error import TestBaseError
 from tests.tools.func import (
     async_identity,
@@ -280,7 +282,7 @@ def test_map_concurrent_with_upstream_buffer_exhaustion(
 def test_map_concurrent_with_upstream_buffer_after_interrupted_exhaustion(
     itype: IterableType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    puller_type = _aiterators._Puller if itype == "async" else _iterators._Puller
+    puller_type = _AsyncPuller if itype == "async" else _SyncPuller
     # interrupt the `._terminate` on exhaustion, before the STOP_ITERATION is queued
     s = stream(range(4)).buffer(2).map(aidentity_or_identity(itype), concurrency=2)
     it = aiter_or_iter(s, itype)

@@ -8,7 +8,7 @@ from typing import (
     cast,
 )
 
-from streamable import _afunctions
+from streamable._async import _afunctions
 from streamable._tools._async import is_async_callable
 from streamable._tools._func import sidify
 from streamable._tools._iter import (

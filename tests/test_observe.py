@@ -15,7 +15,7 @@ from typing import (
 import pytest
 
 from streamable import stream
-from streamable._aiterators import EveryIntervalObserveAsyncIterator
+from streamable._async._concurrent import EveryIntervalObserveAsyncIterator
 from streamable._tools._func import asyncify
 from streamable._tools._observation import Observation
 from tests.tools.error import TestBaseError, TestError

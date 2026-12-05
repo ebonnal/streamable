@@ -70,6 +70,8 @@ version = { attr = "streamable.__version__" }
 [tool.setuptools]
 packages = [
     "streamable",
+    "streamable._async",
+    "streamable._sync",
     "streamable._tools",
     "streamable.visitors",
 ]

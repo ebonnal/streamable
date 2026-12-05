@@ -14,7 +14,7 @@ from typing import (
     cast,
 )
 
-from streamable import _aiterators
+from streamable._async import _concurrent, _sequential
 from streamable._tools._async import AsyncCallable, is_async_callable
 from streamable._tools._func import asyncify
 from streamable._tools._iter import ClosableAsyncIterator
@@ -29,7 +29,7 @@ def buffer(
     upstream: ClosableAsyncIterator[T],
     up_to: int,
 ) -> ClosableAsyncIterator[T]:
-    return _aiterators.BufferAsyncIterator(upstream, up_to)
+    return _concurrent.BufferAsyncIterator(upstream, up_to)
 
 
 def catch(
@@ -41,7 +41,7 @@ def catch(
     do: Optional[Union[Callable[[Exc], object], AsyncCallable[Exc, object]]] = None,
     stop: bool = False,
 ) -> ClosableAsyncIterator[Union[T, U]]:
-    return _aiterators.CatchAsyncIterator(
+    return _sequential.CatchAsyncIterator(
         upstream,
         errors,
         where=asyncify(where),
@@ -55,7 +55,7 @@ def filter(
     where: Union[Callable[[T], object], AsyncCallable[T, object]],
     upstream: ClosableAsyncIterator[T],
 ) -> ClosableAsyncIterator[T]:
-    return _aiterators.FilterAsyncIterator(upstream, asyncify(where))
+    return _sequential.FilterAsyncIterator(upstream, asyncify(where))
 
 
 def flatten(
@@ -65,8 +65,8 @@ def flatten(
     as_completed: bool = False,
 ) -> ClosableAsyncIterator[T]:
     if concurrency == 1:
-        return _aiterators.FlattenAsyncIterator(upstream)
-    return _aiterators.ConcurrentFlattenAsyncIterator(
+        return _sequential.FlattenAsyncIterator(upstream)
+    return _concurrent.ConcurrentFlattenAsyncIterator(
         upstream,
         concurrency=concurrency,
         as_completed=as_completed,
@@ -82,13 +82,13 @@ def group(
 ) -> Union[ClosableAsyncIterator[List[T]], ClosableAsyncIterator[Tuple[U, List[T]]]]:
     if within is None:
         if by is None:
-            return _aiterators.GroupAsyncIterator(upstream, up_to=up_to)
-        return _aiterators.FlattenAsyncIterator(
-            _aiterators.GroupByAsyncIterator(upstream, by=asyncify(by), up_to=up_to)
+            return _sequential.GroupAsyncIterator(upstream, up_to=up_to)
+        return _sequential.FlattenAsyncIterator(
+            _sequential.GroupByAsyncIterator(upstream, by=asyncify(by), up_to=up_to)
         )
     if by is None:
-        return _aiterators.MapAsyncIterator(
-            _aiterators.GroupByWithinAsyncIterator(
+        return _sequential.MapAsyncIterator(
+            _concurrent.GroupByWithinAsyncIterator(
                 upstream,
                 by=asyncify(lambda _: None),
                 up_to=up_to,
@@ -96,7 +96,7 @@ def group(
             ),
             asyncify(itemgetter(1)),
         )
-    return _aiterators.GroupByWithinAsyncIterator(
+    return _concurrent.GroupByWithinAsyncIterator(
         upstream, by=asyncify(by), up_to=up_to, within=within
     )
 
@@ -109,16 +109,16 @@ def map(
     as_completed: bool = False,
 ) -> ClosableAsyncIterator[U]:
     if concurrency == 1:
-        return _aiterators.MapAsyncIterator(upstream, asyncify(into))
+        return _sequential.MapAsyncIterator(upstream, asyncify(into))
     if is_async_callable(into):
-        return _aiterators.AsyncConcurrentMapAsyncIterator(
+        return _concurrent.AsyncConcurrentMapAsyncIterator(
             upstream,
             into,
             concurrency=concurrency,
             as_completed=as_completed,
         )
     else:
-        return _aiterators.ExecutorConcurrentMapAsyncIterator(
+        return _concurrent.ExecutorConcurrentMapAsyncIterator(
             upstream,
             cast(Callable[[T], U], into),
             concurrency=concurrency,
@@ -136,12 +136,12 @@ def observe(
     ],
 ) -> ClosableAsyncIterator[T]:
     if every is None:
-        return _aiterators.PowerObserveAsyncIterator(upstream, subject, asyncify(do))
+        return _sequential.PowerObserveAsyncIterator(upstream, subject, asyncify(do))
     elif isinstance(every, int):
-        return _aiterators.EveryIntObserveAsyncIterator(
+        return _sequential.EveryIntObserveAsyncIterator(
             upstream, subject, every, asyncify(do)
         )
-    return _aiterators.EveryIntervalObserveAsyncIterator(
+    return _concurrent.EveryIntervalObserveAsyncIterator(
         upstream, subject, every, asyncify(do)
     )
 
@@ -151,8 +151,8 @@ def skip(
     until: Union[int, Callable[[T], object], AsyncCallable[T, object]],
 ) -> ClosableAsyncIterator[T]:
     if isinstance(until, int):
-        return _aiterators.CountSkipAsyncIterator(upstream, until)
-    return _aiterators.PredicateSkipAsyncIterator(upstream, asyncify(until))
+        return _sequential.CountSkipAsyncIterator(upstream, until)
+    return _sequential.PredicateSkipAsyncIterator(upstream, asyncify(until))
 
 
 def take(
@@ -160,8 +160,8 @@ def take(
     until: Union[int, Callable[[T], object], AsyncCallable[T, object]],
 ) -> ClosableAsyncIterator[T]:
     if isinstance(until, int):
-        return _aiterators.CountTakeAsyncIterator(upstream, until)
-    return _aiterators.PredicateTakeAsyncIterator(upstream, asyncify(until))
+        return _sequential.CountTakeAsyncIterator(upstream, until)
+    return _sequential.PredicateTakeAsyncIterator(upstream, asyncify(until))
 
 
 def throttle(
@@ -170,4 +170,4 @@ def throttle(
     *,
     per: datetime.timedelta,
 ) -> ClosableAsyncIterator[T]:
-    return _aiterators.ThrottleAsyncIterator(upstream, count, per)
+    return _sequential.ThrottleAsyncIterator(upstream, count, per)

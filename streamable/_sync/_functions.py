@@ -14,7 +14,7 @@ from typing import (
     Union,
 )
 
-from streamable import _iterators
+from streamable._sync import _concurrent, _sequential
 from streamable._tools._iter import ClosableIterator
 from streamable._tools._observation import Observation
 
@@ -27,7 +27,7 @@ def buffer(
     upstream: ClosableIterator[T],
     up_to: int,
 ) -> ClosableIterator[T]:
-    return _iterators.BufferIterator(upstream, up_to)
+    return _concurrent.BufferIterator(upstream, up_to)
 
 
 def catch(
@@ -39,7 +39,7 @@ def catch(
     do: Optional[Callable[[Exc], object]] = None,
     stop: bool = False,
 ) -> ClosableIterator[Union[T, U]]:
-    return _iterators.CatchIterator(
+    return _sequential.CatchIterator(
         upstream,
         errors,
         where=where,
@@ -53,7 +53,7 @@ def filter(
     where: Callable[[T], object],
     upstream: ClosableIterator[T],
 ) -> ClosableIterator[T]:
-    return _iterators.FilterIterator(where, upstream)
+    return _sequential.FilterIterator(where, upstream)
 
 
 def flatten(
@@ -63,8 +63,8 @@ def flatten(
     as_completed: bool = False,
 ) -> ClosableIterator[T]:
     if concurrency == 1:
-        return _iterators.FlattenIterator(upstream)
-    return _iterators.ConcurrentFlattenIterator(
+        return _sequential.FlattenIterator(upstream)
+    return _concurrent.ConcurrentFlattenIterator(
         upstream,
         concurrency=concurrency,
         as_completed=as_completed,
@@ -80,18 +80,20 @@ def group(
 ) -> Union[Iterator[List[T]], Iterator[Tuple[U, List[T]]]]:
     if within is None:
         if by is None:
-            return _iterators.GroupIterator(upstream, up_to=up_to)
-        return _iterators.FlattenIterator(
-            _iterators.GroupByIterator(upstream, by=by, up_to=up_to)
+            return _sequential.GroupIterator(upstream, up_to=up_to)
+        return _sequential.FlattenIterator(
+            _sequential.GroupByIterator(upstream, by=by, up_to=up_to)
         )
     if by is None:
-        return _iterators.MapIterator(
+        return _sequential.MapIterator(
             itemgetter(1),
-            _iterators.GroupByWithinIterator(
+            _concurrent.GroupByWithinIterator(
                 upstream, by=lambda _: None, up_to=up_to, within=within
             ),
         )
-    return _iterators.GroupByWithinIterator(upstream, by=by, up_to=up_to, within=within)
+    return _concurrent.GroupByWithinIterator(
+        upstream, by=by, up_to=up_to, within=within
+    )
 
 
 def map(
@@ -102,9 +104,9 @@ def map(
     as_completed: bool = False,
 ) -> ClosableIterator[U]:
     if concurrency == 1:
-        return _iterators.MapIterator(into, upstream)
+        return _sequential.MapIterator(into, upstream)
     else:
-        return _iterators.ConcurrentMapIterator(
+        return _concurrent.ConcurrentMapIterator(
             upstream,
             into,
             concurrency=concurrency,
@@ -119,10 +121,10 @@ def observe(
     do: Callable[[Observation], object],
 ) -> ClosableIterator[T]:
     if every is None:
-        return _iterators.PowerObserveIterator(upstream, subject, do)
+        return _sequential.PowerObserveIterator(upstream, subject, do)
     elif isinstance(every, int):
-        return _iterators.EveryIntObserveIterator(upstream, subject, every, do)
-    return _iterators.EveryIntervalObserveIterator(upstream, subject, every, do)
+        return _sequential.EveryIntObserveIterator(upstream, subject, every, do)
+    return _concurrent.EveryIntervalObserveIterator(upstream, subject, every, do)
 
 
 def skip(
@@ -130,8 +132,8 @@ def skip(
     until: Union[int, Callable[[T], object]],
 ) -> ClosableIterator[T]:
     if isinstance(until, int):
-        return _iterators.CountSkipIterator(upstream, until)
-    return _iterators.PredicateSkipIterator(upstream, until)
+        return _sequential.CountSkipIterator(upstream, until)
+    return _sequential.PredicateSkipIterator(upstream, until)
 
 
 def take(
@@ -139,8 +141,8 @@ def take(
     until: Union[int, Callable[[T], object]],
 ) -> ClosableIterator[T]:
     if isinstance(until, int):
-        return _iterators.CountTakeIterator(upstream, until)
-    return _iterators.PredicateTakeIterator(upstream, until)
+        return _sequential.CountTakeIterator(upstream, until)
+    return _sequential.PredicateTakeIterator(upstream, until)
 
 
 def throttle(
@@ -149,4 +151,4 @@ def throttle(
     *,
     per: datetime.timedelta,
 ) -> ClosableIterator[T]:
-    return _iterators.ThrottleIterator(upstream, count, per)
+    return _sequential.ThrottleIterator(upstream, count, per)

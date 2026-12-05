@@ -5,8 +5,8 @@ from typing import Any, Callable
 import pytest
 
 from streamable import stream
-from streamable._aiterators import ThrottleAsyncIterator
-from streamable._iterators import ThrottleIterator
+from streamable._async._sequential import ThrottleAsyncIterator
+from streamable._sync._sequential import ThrottleIterator
 from tests.tools.error import TestBaseError, TestError
 from tests.tools.func import async_throw_func, throw_func
 from tests.tools.iter import (

@@ -8,7 +8,7 @@ from typing import (
     cast,
 )
 
-from streamable import _functions
+from streamable._sync import _functions
 from streamable._tools._func import sidify
 from streamable._tools._iter import ClosableIterator, GuardedIterator, fn_to_iter
 from streamable.visitors import Visitor
