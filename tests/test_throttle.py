@@ -6,7 +6,6 @@ import pytest
 
 from streamable import stream
 from streamable._async._sequential import ThrottleAsyncIterator
-from streamable._sync._sequential import ThrottleIterator
 from tests.tools.error import TestBaseError, TestError
 from tests.tools.func import async_throw_func, throw_func
 from tests.tools.iter import (
@@ -87,13 +86,13 @@ def test_throttle_sleep_interruption(
     assert anext_or_next(it, itype) == 0
 
     def patch_sleep() -> None:
-        monkeypatch.setattr(
-            ThrottleAsyncIterator if itype == "async" else ThrottleIterator,
-            "_sleep",
-            async_throw_func(TestBaseError)
-            if itype == "async"
-            else throw_func(TestBaseError),
-        )
+        if itype == "async":
+            monkeypatch.setattr(
+                ThrottleAsyncIterator, "_sleep", async_throw_func(TestBaseError)
+            )
+        else:
+            # the sync operator may be compiled: patch what it calls
+            monkeypatch.setattr(time, "sleep", throw_func(TestBaseError))
 
     patch_sleep()
     with pytest.raises(TestBaseError):

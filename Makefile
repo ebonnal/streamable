@@ -9,7 +9,7 @@ help:
 	@echo "Available commands:"
 	@echo "  make all             - Run all tasks: venv, test, type-check, format"
 	@echo "  make venv            - Create a virtual environment and install dependencies"
-	@echo "  make test            - Run unit tests and check coverage"
+	@echo "  make test            - Run unit tests compiled, then interpreted and check coverage"
 	@echo "  make type-check      - Check typing via mypy and pyright"
 	@echo "  make format          - Format via ruff"
 	@echo "  make format-check    - Check the formatting via ruff"
@@ -20,7 +20,8 @@ venv:
 	uv pip install -e ".[dev]"
 
 test:
-	$(VENV_DIR)/bin/python -m pytest --cov=streamable --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=100 -sx
+	STREAMABLE_EXPECT_SPEEDUPS=1 $(VENV_DIR)/bin/python -m pytest -sx
+	STREAMABLE_NO_SPEEDUPS=1 STREAMABLE_EXPECT_SPEEDUPS=0 $(VENV_DIR)/bin/python -m pytest --cov=streamable --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=100 -sx
 
 type-check:
 	$(VENV_DIR)/bin/python -m mypy --install-types --non-interactive streamable tests

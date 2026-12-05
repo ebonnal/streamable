@@ -1,12 +1,17 @@
+"""
+The sequential async operators: the twins of `streamable._sync._sequential`, with the same shape (the sync ones are shaped for mypyc).
+"""
+
 import asyncio
 import datetime
+import sys
 import time
-from collections import defaultdict, deque
 from typing import (
+    Any,
     AsyncIterable,
     AsyncIterator,
-    Deque,
     Dict,
+    Final,
     Iterable,
     List,
     Optional,
@@ -35,6 +40,9 @@ from streamable._tools._iter import (
 from streamable._tools._observation import Observation
 from streamable._tools._validation import validate_iterable
 
+# never mutated
+_EMPTY_LIST: Final[List[Any]] = []
+
 
 class CatchAsyncIterator(_BaseOperationAsyncIterator[T, Union[T, U]]):
     __slots__ = ("errors", "where", "replace", "do", "stop", "_stopped")
@@ -61,7 +69,7 @@ class CatchAsyncIterator(_BaseOperationAsyncIterator[T, Union[T, U]]):
             if self._stopped:
                 await self._attempt_aclose_then_stop()
             try:
-                return await self.upstream.__anext__()
+                return await self._upstream_anext()
             except StopAsyncIteration:
                 raise
             except self.errors as e:
@@ -76,15 +84,32 @@ class CatchAsyncIterator(_BaseOperationAsyncIterator[T, Union[T, U]]):
                 raise
 
 
-###########
-# flatten #
-###########
+# kinds of the iterables to flatten
+_ASYNC_OWNED: Final = 0
+_ASYNC_NOT_OWNED: Final = 1
+_SYNC_OWNED: Final = 2
+_SYNC_NOT_OWNED: Final = 3
+
+# per type (bounded: keeps the types alive)
+_FLATTEN_KINDS: Final[Dict[type, int]] = {}
+_FLATTEN_KINDS_MAX_SIZE: Final = 1024
+
+
+def _flatten_kind(iterable: object) -> int:
+    validate_iterable(cast(Iterable[Any], iterable))
+    if hasattr(type(iterable), "__aiter__"):
+        if hasattr(type(iterable), "__anext__"):
+            return _ASYNC_NOT_OWNED
+        return _ASYNC_OWNED
+    if hasattr(type(iterable), "__next__"):
+        return _SYNC_NOT_OWNED
+    return _SYNC_OWNED
 
 
 class FlattenAsyncIterator(
     _BaseOperationAsyncIterator[Union[Iterable[T], AsyncIterable[T]], T]
 ):
-    __slots__ = ("_iterator", "_iterator_owned")
+    __slots__ = ("_iterator", "_iterator_owned", "_list", "_tuple", "_index")
 
     def __init__(
         self,
@@ -93,22 +118,51 @@ class FlattenAsyncIterator(
         super().__init__(upstream)
         self._iterator: AsyncIterator[T] = empty_aiter
         self._iterator_owned: bool = False
+        # a `list` or `tuple` is iterated by index, as its iterator would
+        self._list: List[T] = _EMPTY_LIST
+        self._tuple: Tuple[T, ...] = ()
+        self._index = 0
 
     async def __anext__(self) -> T:
         while True:
-            try:
-                return await self._iterator.__anext__()
-            except StopAsyncIteration:
-                self._iterator = empty_aiter
-                iterable = await self.upstream.__anext__()
-                validate_iterable(iterable)
-                if hasattr(type(iterable), "__aiter__"):
-                    self._iterator_owned = not hasattr(type(iterable), "__anext__")
-                    self._iterator = cast(AsyncIterable[T], iterable).__aiter__()
-                else:
-                    self._iterator_owned = not hasattr(type(iterable), "__next__")
-                    iterator = cast(Iterable[T], iterable).__iter__()
-                    self._iterator = SyncToClosableAsyncIterator(iterator)
+            index = self._index
+            if index < len(self._list):
+                self._index = index + 1
+                return self._list[index]
+            if index < len(self._tuple):
+                self._index = index + 1
+                return self._tuple[index]
+            async for elem in self._iterator:
+                return elem
+            self._iterator = empty_aiter
+            async for iterable in self.upstream:
+                break
+            else:
+                raise StopAsyncIteration
+            self._index = 0
+            if type(iterable) is list:
+                self._list = cast(List[T], iterable)
+                self._tuple = ()
+                self._iterator_owned = False
+                continue
+            self._list = _EMPTY_LIST
+            if type(iterable) is tuple:
+                self._tuple = cast(Tuple[T, ...], iterable)
+                self._iterator_owned = False
+                continue
+            self._tuple = ()
+            kind = _FLATTEN_KINDS.get(type(iterable), -1)
+            if kind < 0:
+                kind = _flatten_kind(iterable)
+                if len(_FLATTEN_KINDS) < _FLATTEN_KINDS_MAX_SIZE:
+                    _FLATTEN_KINDS[type(iterable)] = kind
+            if kind <= _ASYNC_NOT_OWNED:
+                self._iterator_owned = kind == _ASYNC_OWNED
+                self._iterator = cast(AsyncIterable[T], iterable).__aiter__()
+            else:
+                self._iterator_owned = kind == _SYNC_OWNED
+                iterator = iter(cast(Iterable[T], iterable))
+                self._iterator = SyncToClosableAsyncIterator(iterator)
 
     async def aclose(self) -> None:
         if not self._closed:
@@ -116,11 +170,6 @@ class FlattenAsyncIterator(
                 await safe_aclose_fn(self._iterator)()
             await self._safe_aclose_upstream()
             self._closed = True
-
-
-#########
-# group #
-#########
 
 
 class GroupAsyncIterator(_BaseOperationAsyncIterator[T, List[T]]):
@@ -132,7 +181,7 @@ class GroupAsyncIterator(_BaseOperationAsyncIterator[T, List[T]]):
         up_to: Optional[int],
     ) -> None:
         super().__init__(upstream)
-        self.up_to = up_to or cast(int, float("inf"))
+        self.up_to = up_to or sys.maxsize
         self._group: List[T] = []
         self._to_raise: Optional[Exception] = None
 
@@ -142,18 +191,21 @@ class GroupAsyncIterator(_BaseOperationAsyncIterator[T, List[T]]):
                 raise self._to_raise
             finally:
                 self._to_raise = None
-        while len(self._group) < self.up_to:
-            try:
-                self._group.append(await self.upstream.__anext__())
-            except Exception as e:
-                if self._group:
-                    self._to_raise = e
-                    break
-                raise
+        group = self._group
+        up_to = self.up_to
         try:
-            return self._group
-        finally:
-            self._group = []
+            async for elem in self.upstream:
+                group.append(elem)
+                if len(group) >= up_to:
+                    break
+            else:
+                raise StopAsyncIteration
+        except Exception as e:
+            if not group:
+                raise
+            self._to_raise = e
+        self._group = []
+        return group
 
 
 class GroupByAsyncIterator(_BaseOperationAsyncIterator[T, Iterable[Tuple[U, List[T]]]]):
@@ -166,9 +218,9 @@ class GroupByAsyncIterator(_BaseOperationAsyncIterator[T, Iterable[Tuple[U, List
         by: AsyncCallable[T, U],
     ) -> None:
         super().__init__(upstream)
-        self.up_to = up_to or cast(int, float("inf"))
+        self.up_to = up_to or sys.maxsize
         self.by = by
-        self._groups: Dict[U, List[T]] = defaultdict(list)
+        self._groups: Dict[U, List[T]] = {}
         self._to_raise: Optional[Exception] = None
 
     async def __anext__(self) -> Iterable[Tuple[U, List[T]]]:
@@ -177,23 +229,27 @@ class GroupByAsyncIterator(_BaseOperationAsyncIterator[T, Iterable[Tuple[U, List
                 raise self._to_raise
             finally:
                 self._to_raise = None
-        while True:
-            try:
-                elem = await self.upstream.__anext__()
-                key = await self.by(elem)
-                group = self._groups[key]
+        groups = self._groups
+        up_to = self.up_to
+        by = self.by
+        try:
+            async for elem in self.upstream:
+                key = await by(elem)
+                group = groups.get(key)
+                if group is None:
+                    group = []
+                    groups[key] = group
                 group.append(elem)
-                if len(group) == self.up_to:
-                    del self._groups[key]
+                if len(group) == up_to:
+                    del groups[key]
                     return ((key, group),)
-            except Exception as e:
-                if self._groups:
-                    self._to_raise = e
-                    try:
-                        return self._groups.items()
-                    finally:
-                        self._groups = defaultdict(list)
+            raise StopAsyncIteration
+        except Exception as e:
+            if not groups:
                 raise
+            self._to_raise = e
+            self._groups = {}
+            return groups.items()
 
 
 class CountSkipAsyncIterator(_BaseOperationAsyncIterator[T, T]):
@@ -204,11 +260,15 @@ class CountSkipAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         self._remaining_to_skip = count
 
     async def __anext__(self) -> T:
-        while self._remaining_to_skip > 0:
-            await self.upstream.__anext__()
-            # do not count exceptions as skipped elements
-            self._remaining_to_skip -= 1
-        return await self.upstream.__anext__()
+        if self._remaining_to_skip > 0:
+            async for _ in self.upstream:
+                # do not count exceptions as skipped elements
+                self._remaining_to_skip -= 1
+                if self._remaining_to_skip <= 0:
+                    break
+            else:
+                raise StopAsyncIteration
+        return await self._upstream_anext()
 
 
 class PredicateSkipAsyncIterator(_BaseOperationAsyncIterator[T, T]):
@@ -222,17 +282,14 @@ class PredicateSkipAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         self._satisfied = False
 
     async def __anext__(self) -> T:
-        elem = await self.upstream.__anext__()
         if not self._satisfied:
-            while not await self.until(elem):
-                elem = await self.upstream.__anext__()
-            self._satisfied = True
-        return elem
-
-
-############
-# take #
-############
+            until = self.until
+            async for elem in self.upstream:
+                if await until(elem):
+                    self._satisfied = True
+                    return elem
+            raise StopAsyncIteration
+        return await self._upstream_anext()
 
 
 class CountTakeAsyncIterator(_BaseOperationAsyncIterator[T, T]):
@@ -245,7 +302,7 @@ class CountTakeAsyncIterator(_BaseOperationAsyncIterator[T, T]):
     async def __anext__(self) -> T:
         if self._remaining_to_take <= 0:
             await self._attempt_aclose_then_stop()
-        elem = await self.upstream.__anext__()
+        elem = await self._upstream_anext()
         self._remaining_to_take -= 1
         return elem
 
@@ -263,16 +320,11 @@ class PredicateTakeAsyncIterator(_BaseOperationAsyncIterator[T, T]):
     async def __anext__(self) -> T:
         if self._satisfied:
             await self._attempt_aclose_then_stop()
-        elem = await self.upstream.__anext__()
+        elem = await self._upstream_anext()
         if await self.until(elem):
             self._satisfied = True
             return await self.__anext__()
         return elem
-
-
-#######
-# map #
-#######
 
 
 class MapAsyncIterator(_BaseOperationAsyncIterator[T, U]):
@@ -286,11 +338,6 @@ class MapAsyncIterator(_BaseOperationAsyncIterator[T, U]):
 
     async def __anext__(self) -> U:
         return await self.into(await self.upstream.__anext__())
-
-
-##########
-# filter #
-##########
 
 
 class FilterAsyncIterator(_BaseOperationAsyncIterator[T, T]):
@@ -307,11 +354,6 @@ class FilterAsyncIterator(_BaseOperationAsyncIterator[T, T]):
             elem = await self.upstream.__anext__()
             if await self.where(elem):
                 return elem
-
-
-###########
-# observe #
-###########
 
 
 class PowerObserveAsyncIterator(_BaseObserveAsyncIterator[T]):
@@ -357,6 +399,8 @@ class ThrottleAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         "up_to",
         "_window_seconds",
         "_emission_timestamps",
+        "_oldest_emission",
+        "_elem_in_flight",
         "_in_flight_elem",
         "_in_flight_error",
     )
@@ -370,40 +414,48 @@ class ThrottleAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         super().__init__(upstream)
         self.up_to = up_to
         self._window_seconds = per.total_seconds()
-        self._emission_timestamps: Deque[float] = deque()
-        self._in_flight_elem: Deque[T] = deque(maxlen=1)
-        self._in_flight_error: Deque[Exception] = deque(maxlen=1)
+        # the last `up_to` emissions, as a ring starting at `_oldest_emission`
+        self._emission_timestamps: List[float] = []
+        self._oldest_emission = 0
+        # what an interrupted `__anext__` left in flight
+        self._elem_in_flight = False
+        self._in_flight_elem: Optional[T] = None
+        self._in_flight_error: Optional[Exception] = None
 
     async def _sleep(self) -> None:
+        timestamps = self._emission_timestamps
         # did we reach `up_to` emissions?
-        if len(self._emission_timestamps) >= self.up_to:
+        if len(timestamps) >= self.up_to:
+            oldest = self._oldest_emission
             # sleep until the oldest emission leaves the window
-            oldest_leaves_window_at = (
-                self._emission_timestamps[0] + self._window_seconds
-            )
-            await asyncio.sleep(max(0, oldest_leaves_window_at - time.perf_counter()))
-            # remove the oldest emission
-            self._emission_timestamps.popleft()
-        # register the new emission
-        self._emission_timestamps.append(time.perf_counter())
+            delay = timestamps[oldest] + self._window_seconds - time.perf_counter()
+            await asyncio.sleep(delay if delay > 0 else 0)
+            # replace the oldest emission by the new one
+            timestamps[oldest] = time.perf_counter()
+            self._oldest_emission = oldest + 1 if oldest + 1 < self.up_to else 0
+        else:
+            # register the new emission
+            timestamps.append(time.perf_counter())
 
     async def __anext__(self) -> T:
-        try:
-            if self._in_flight_error:
-                raise self._in_flight_error[0]
-            if not self._in_flight_elem:
-                self._in_flight_elem.append(await self.upstream.__anext__())
+        error = self._in_flight_error
+        if error is not None:
             await self._sleep()
-            return self._in_flight_elem.pop()
-        except StopAsyncIteration:
-            raise
-        except Exception as e:
-            if not self._in_flight_error:
-                self._in_flight_error.append(e)
-            await self._sleep()
-            raise self._in_flight_error.pop()
-
-
-##########################
-# concurrent map/flatten #
-##########################
+            self._in_flight_error = None
+            raise error
+        if not self._elem_in_flight:
+            try:
+                self._in_flight_elem = await self._upstream_anext()
+            except StopAsyncIteration:
+                raise
+            except Exception as e:
+                self._in_flight_error = e
+                await self._sleep()
+                self._in_flight_error = None
+                raise
+            self._elem_in_flight = True
+        await self._sleep()
+        elem = cast(T, self._in_flight_elem)
+        self._elem_in_flight = False
+        self._in_flight_elem = None
+        return elem

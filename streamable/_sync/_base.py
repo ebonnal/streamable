@@ -1,3 +1,7 @@
+"""
+The bases of the sync operators, compiled by mypyc along with `streamable._sync._sequential` where possible (see `setup.py`).
+"""
+
 import datetime
 import time
 from abc import abstractmethod
@@ -16,6 +20,7 @@ from streamable._tools._iter import (
     GuardedIterator,
     safe_close_fn,
 )
+from streamable._tools._mypyc import mypyc_attr
 from streamable._tools._observation import Observation
 
 T = TypeVar("T")
@@ -23,6 +28,7 @@ U = TypeVar("U")
 Exc = TypeVar("Exc", bound=Exception)
 
 
+@mypyc_attr(allow_interpreted_subclasses=True)
 class _BaseOperationIterator(ClosableIterator[U], Generic[T, U]):
     """
     Provides `.close` of owned upstream, and unwraps upstream if it's a `GuardedIterator`.
@@ -30,6 +36,7 @@ class _BaseOperationIterator(ClosableIterator[U], Generic[T, U]):
 
     __slots__ = (
         "upstream",
+        "_upstream_next",
         "_closed",
         "_safe_close_upstream",
         "_closure_attempted",
@@ -42,6 +49,7 @@ class _BaseOperationIterator(ClosableIterator[U], Generic[T, U]):
         else:
             self.upstream = upstream
             self._safe_close_upstream = safe_close_fn(upstream)
+        self._upstream_next: Callable[[], T] = self.upstream.__next__
         self._closed = False
         self._closure_attempted = False
 
@@ -59,6 +67,7 @@ class _BaseOperationIterator(ClosableIterator[U], Generic[T, U]):
                 self.close()
 
 
+@mypyc_attr(allow_interpreted_subclasses=True)
 class _BaseObserveIterator(_BaseOperationIterator[T, T]):
     __slots__ = (
         "subject",
@@ -74,6 +83,8 @@ class _BaseObserveIterator(_BaseOperationIterator[T, T]):
         "_stopped",
         "_in_flight_elem",
         "_in_flight_error",
+        "_elements_threshold",
+        "_maybe_in_flight",
     )
 
     def __init__(
@@ -91,11 +102,15 @@ class _BaseObserveIterator(_BaseOperationIterator[T, T]):
         self._elements_observed = 0
         self._errors_observed = 0
         self._activated = False
-        self._start_point: float = 0
+        self._start_point: float = 0.0
         self._do_base_exception: Optional[BaseException] = None
         self._stopped = Event()
         self._in_flight_elem: Deque[T] = deque(maxlen=1)
         self._in_flight_error: Deque[Exception] = deque(maxlen=1)
+        # the elements count of the next observation
+        self._elements_threshold = 0
+        # set before anything is put in flight
+        self._maybe_in_flight = False
 
     @property
     def _emissions(self) -> int:
@@ -136,29 +151,48 @@ class _BaseObserveIterator(_BaseOperationIterator[T, T]):
     def __next__(self) -> T:
         if not self._activated:
             self._activate()
+            self._elements_threshold = self._threshold(self._elements_observed)
+        if self._maybe_in_flight:
+            if self._in_flight_error or self._in_flight_elem:
+                return self._next_in_flight()
+            self._maybe_in_flight = False
         try:
-            if self._in_flight_error:
-                raise self._in_flight_error[0]
-            if not self._in_flight_elem:
-                self._in_flight_elem.append(self.upstream.__next__())
-                self._elements += 1
-                if self._elements >= self._threshold(self._elements_observed):
-                    self._elements_observed = self._elements
-                    self._observe()
-            self._reraise_do_base_exception()
-            return self._in_flight_elem.pop()
+            elem = self._upstream_next()
         except StopIteration:
             self._terminate()
             raise
         except Exception as e:
-            if not self._in_flight_error:
-                self._in_flight_error.append(e)
-                self._errors += 1
-                if self._errors >= self._threshold(self._errors_observed):
-                    self._errors_observed = self._errors
-                    self._observe()
+            self._maybe_in_flight = True
+            self._in_flight_error.append(e)
+            self._errors += 1
+            if self._errors >= self._threshold(self._errors_observed):
+                self._errors_observed = self._errors
+                self._observe()
             self._reraise_do_base_exception()
             raise self._in_flight_error.pop()
+        self._elements += 1
+        if self._elements >= self._elements_threshold:
+            self._maybe_in_flight = True
+            self._in_flight_elem.append(elem)
+            self._elements_observed = self._elements
+            self._elements_threshold = self._threshold(self._elements_observed)
+            self._observe()
+            self._reraise_do_base_exception()
+            return self._in_flight_elem.pop()
+        if self._do_base_exception is not None:
+            self._maybe_in_flight = True
+            self._in_flight_elem.append(elem)
+            self._reraise_do_base_exception()
+        return elem
+
+    def _next_in_flight(self) -> T:
+        """
+        An element or an error was left in flight by an interrupted `__next__`.
+        """
+        self._reraise_do_base_exception()
+        if self._in_flight_error:
+            raise self._in_flight_error.pop()
+        return self._in_flight_elem.pop()
 
     def _terminate(self) -> None:
         self._stopped.set()

@@ -5,6 +5,8 @@ from abc import abstractmethod
 from collections import deque
 from typing import (
     AsyncIterator,
+    Awaitable,
+    Callable,
     Deque,
     Generic,
     Optional,
@@ -33,6 +35,7 @@ class _BaseOperationAsyncIterator(ClosableAsyncIterator[U], Generic[T, U]):
 
     __slots__ = (
         "upstream",
+        "_upstream_anext",
         "_closed",
         "_safe_aclose_upstream",
         "_closure_attempted",
@@ -46,6 +49,7 @@ class _BaseOperationAsyncIterator(ClosableAsyncIterator[U], Generic[T, U]):
         else:
             self.upstream = upstream
             self._safe_aclose_upstream = safe_aclose_fn(upstream)
+        self._upstream_anext: Callable[[], Awaitable[T]] = self.upstream.__anext__
         self._closed = False
         self._closure_attempted = False
 
@@ -78,6 +82,8 @@ class _BaseObserveAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         "_stopped",
         "_in_flight_elem",
         "_in_flight_error",
+        "_elements_threshold",
+        "_maybe_in_flight",
     )
 
     def __init__(
@@ -100,6 +106,10 @@ class _BaseObserveAsyncIterator(_BaseOperationAsyncIterator[T, T]):
         self._stopped: asyncio.Event
         self._in_flight_elem: Deque[T] = deque(maxlen=1)
         self._in_flight_error: Deque[Exception] = deque(maxlen=1)
+        # the elements count of the next observation
+        self._elements_threshold = 0
+        # set before anything is put in flight
+        self._maybe_in_flight = False
 
     @property
     def _emissions(self) -> int:
@@ -142,29 +152,48 @@ class _BaseObserveAsyncIterator(_BaseOperationAsyncIterator[T, T]):
     async def __anext__(self) -> T:
         if not self._activated:
             await self._activate()
+            self._elements_threshold = self._threshold(self._elements_observed)
+        if self._maybe_in_flight:
+            if self._in_flight_error or self._in_flight_elem:
+                return self._next_in_flight()
+            self._maybe_in_flight = False
         try:
-            if self._in_flight_error:
-                raise self._in_flight_error[0]
-            if not self._in_flight_elem:
-                self._in_flight_elem.append(await self.upstream.__anext__())
-                self._elements += 1
-                if self._elements >= self._threshold(self._elements_observed):
-                    self._elements_observed = self._elements
-                    await self._observe()
-            self._reraise_do_base_exception()
-            return self._in_flight_elem.pop()
+            elem = await self._upstream_anext()
         except StopAsyncIteration:
             await self._terminate()
             raise
         except Exception as e:
-            if not self._in_flight_error:
-                self._in_flight_error.append(e)
-                self._errors += 1
-                if self._errors >= self._threshold(self._errors_observed):
-                    self._errors_observed = self._errors
-                    await self._observe()
+            self._maybe_in_flight = True
+            self._in_flight_error.append(e)
+            self._errors += 1
+            if self._errors >= self._threshold(self._errors_observed):
+                self._errors_observed = self._errors
+                await self._observe()
             self._reraise_do_base_exception()
             raise self._in_flight_error.pop()
+        self._elements += 1
+        if self._elements >= self._elements_threshold:
+            self._maybe_in_flight = True
+            self._in_flight_elem.append(elem)
+            self._elements_observed = self._elements
+            self._elements_threshold = self._threshold(self._elements_observed)
+            await self._observe()
+            self._reraise_do_base_exception()
+            return self._in_flight_elem.pop()
+        if self._do_base_exception is not None:
+            self._maybe_in_flight = True
+            self._in_flight_elem.append(elem)
+            self._reraise_do_base_exception()
+        return elem
+
+    def _next_in_flight(self) -> T:
+        """
+        An element or an error was left in flight by an interrupted `__anext__`.
+        """
+        self._reraise_do_base_exception()
+        if self._in_flight_error:
+            raise self._in_flight_error.pop()
+        return self._in_flight_elem.pop()
 
     async def _terminate(self) -> None:
         self._stopped.set()

@@ -359,3 +359,11 @@ async def test_flatten_close_leaves_no_unretrieved_errors(
         del it
         # there will be no "exception was never retrieved" warning
         assert not unretrieved_errors
+
+
+def test_flatten_iterables_of_many_types() -> None:
+    # more types than the kinds of iterables cached per type
+    types = [type(f"List{i}", (list,), {}) for i in range(2000)]
+    assert list(stream(t([i]) for i, t in enumerate(types)).flatten()) == list(
+        range(2000)
+    )
