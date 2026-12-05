@@ -7,6 +7,7 @@ on:
     paths:
       - 'streamable/**'
       - 'tests/**'
+      - 'setup.py'
       - '.github/workflows/test.yml'
 
 jobs:

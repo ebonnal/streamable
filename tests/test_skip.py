@@ -36,6 +36,8 @@ def test_skip_raises_on_negative_until() -> None:
         (stream("1-2-3-4").map(int), 3, [4]),
         # does not count predicate exceptions
         (stream("1-2-3-4"), lambda c: int(c) == 2, ["2", "-", "3", "-", "4"]),
+        # predicate never satisfied
+        (stream("1234"), lambda c: False, []),
     ],
 )
 @pytest.mark.parametrize("adapt", [identity, asyncify])

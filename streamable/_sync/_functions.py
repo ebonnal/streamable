@@ -14,7 +14,7 @@ from typing import (
     Union,
 )
 
-from streamable._sync import _concurrent, _sequential
+from streamable._sync import _builtins_based, _concurrent, _sequential
 from streamable._tools._iter import ClosableIterator
 from streamable._tools._observation import Observation
 
@@ -53,7 +53,7 @@ def filter(
     where: Callable[[T], object],
     upstream: ClosableIterator[T],
 ) -> ClosableIterator[T]:
-    return _sequential.FilterIterator(where, upstream)
+    return _builtins_based.FilterIterator(where, upstream)
 
 
 def flatten(
@@ -85,7 +85,7 @@ def group(
             _sequential.GroupByIterator(upstream, by=by, up_to=up_to)
         )
     if by is None:
-        return _sequential.MapIterator(
+        return _builtins_based.MapIterator(
             itemgetter(1),
             _concurrent.GroupByWithinIterator(
                 upstream, by=lambda _: None, up_to=up_to, within=within
@@ -104,7 +104,7 @@ def map(
     as_completed: bool = False,
 ) -> ClosableIterator[U]:
     if concurrency == 1:
-        return _sequential.MapIterator(into, upstream)
+        return _builtins_based.MapIterator(into, upstream)
     else:
         return _concurrent.ConcurrentMapIterator(
             upstream,

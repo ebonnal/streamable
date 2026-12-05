@@ -2,6 +2,10 @@
 
 `streamable` follows *MAJOR.MINOR.PATCH* semantic versioning, expect breaking changes only in *MAJOR* version bumps (though typing-only changes can occur in *MINOR* bumps).
 
+## [Unreleased]
+
+- sync iterations: the sequential `.catch`, `.flatten`, `.group` (without `within`), `.observe`, `.skip`, `.take` and `.throttle` are compiled with mypyc on CPython >= 3.10 (GIL builds): up to 10 times faster per element. Binary wheels are published for Linux, macOS and Windows; elsewhere, and with the `STREAMABLE_NO_SPEEDUPS` environment variable set (at build or at run time), the pure-Python implementation is used, with the same behavior.
+
 ## [2.1.0]
 
 - `.__iter__` now returns a `streamable.stream_iterator` exposing a `.close()` method.

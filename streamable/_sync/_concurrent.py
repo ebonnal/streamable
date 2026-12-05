@@ -1,4 +1,5 @@
 import datetime
+import sys
 import queue
 import time
 import weakref
@@ -153,11 +154,6 @@ class _PullerBasedIterator(_BaseOperationIterator[T, U]):
             self._puller.clear()
 
 
-##########
-# buffer #
-##########
-
-
 class BufferIterator(_PullerBasedIterator[T, T]):
     __slots__ = ()
 
@@ -188,11 +184,6 @@ class BufferIterator(_PullerBasedIterator[T, T]):
             return ExceptionContainer.raise_if_instance(elem)
         finally:
             del elem
-
-
-#########
-# catch #
-#########
 
 
 class GroupByWithinIterator(_PullerBasedIterator[T, Tuple[U, List[T]]]):
@@ -277,11 +268,6 @@ class GroupByWithinIterator(_PullerBasedIterator[T, Tuple[U, List[T]]]):
                 raise
 
 
-########
-# skip #
-########
-
-
 class EveryIntervalObserveIterator(_BaseObserveIterator[T]):
     __slots__ = ("__weakref__", "every", "_thread_is_done")
 
@@ -329,7 +315,7 @@ class EveryIntervalObserveIterator(_BaseObserveIterator[T]):
         super()._activate()
 
     def _threshold(self, observed: int) -> int:
-        return cast(int, float("inf"))
+        return sys.maxsize
 
     def _terminate(self) -> None:
         self._stopped.set()
@@ -338,11 +324,6 @@ class EveryIntervalObserveIterator(_BaseObserveIterator[T]):
 
     def __del__(self) -> None:
         self._stopped.set()
-
-
-############
-# throttle #
-############
 
 
 class _ConcurrentIterator(_BaseOperationIterator[T, U]):

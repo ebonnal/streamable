@@ -1,5 +1,8 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = [
+    "setuptools>=68",
+    "mypy==2.4.1; platform_python_implementation == 'CPython' and python_version >= '3.10'",
+]
 build-backend = "setuptools.build_meta"
 
 [project]

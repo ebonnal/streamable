@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import sys
 import time
 import weakref
 from abc import abstractmethod
@@ -178,11 +179,6 @@ class _PullerBasedAsyncIterator(_BaseOperationAsyncIterator[T, U]):
             self._puller.clear()
 
 
-##########
-# buffer #
-##########
-
-
 class BufferAsyncIterator(_PullerBasedAsyncIterator[T, T]):
     __slots__ = ()
 
@@ -209,11 +205,6 @@ class BufferAsyncIterator(_PullerBasedAsyncIterator[T, T]):
             return ExceptionContainer.raise_if_instance(elem)
         finally:
             del elem
-
-
-#########
-# catch #
-#########
 
 
 class GroupByWithinAsyncIterator(_PullerBasedAsyncIterator[T, Tuple[U, List[T]]]):
@@ -309,11 +300,6 @@ class GroupByWithinAsyncIterator(_PullerBasedAsyncIterator[T, Tuple[U, List[T]]]
         cancel_threadsafe(self._in_flight_pull)
 
 
-########
-# skip #
-########
-
-
 class EveryIntervalObserveAsyncIterator(_BaseObserveAsyncIterator[T]):
     __slots__ = ("__weakref__", "every", "_task")
 
@@ -360,7 +346,7 @@ class EveryIntervalObserveAsyncIterator(_BaseObserveAsyncIterator[T]):
         await asyncio.sleep(0)
 
     def _threshold(self, observed: int) -> int:
-        return cast(int, float("inf"))
+        return sys.maxsize
 
     async def _terminate(self) -> None:
         self._stopped.set()
@@ -371,11 +357,6 @@ class EveryIntervalObserveAsyncIterator(_BaseObserveAsyncIterator[T]):
         if self._task is not None:
             with suppress(RuntimeError):
                 self._task.get_loop().call_soon_threadsafe(self._stopped.set)
-
-
-############
-# throttle #
-############
 
 
 class _ConcurrentAsyncIterator(_BaseOperationAsyncIterator[T, U]):

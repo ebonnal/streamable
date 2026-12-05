@@ -5,6 +5,8 @@ docs/_build/
 build/
 dist/
 *.egg-info/
+*.so
+*.pyd
 .*
 !.github/
 !.readthedocs.yaml

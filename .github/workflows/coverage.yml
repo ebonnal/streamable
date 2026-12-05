@@ -5,6 +5,7 @@ on:
     paths:
       - 'streamable/**'
       - 'tests/**'
+      - 'setup.py'
       - '.github/workflows/coverage.yml'
 
 jobs:
