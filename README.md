@@ -1,4 +1,4 @@
-> **This library is human-implemented**, AI is only used for bug-hunting, mechanical edits and line completion.
+> **`streamable` is human-implemented**, AI is used for bug-hunting and mechanical edits only.
 
 # ༄ `streamable`
 
