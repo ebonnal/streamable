@@ -24,7 +24,7 @@ from typing import (
 )
 
 from streamable._tools._async import AsyncCallable
-from streamable._tools._context import aclosing
+from streamable._tools._closing import aclosing
 from streamable._tools._iter import (
     AsyncToSyncIterator,
     ClosableAsyncIterator,

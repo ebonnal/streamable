@@ -411,7 +411,7 @@ def test_close_example() -> None:
 
 @pytest.mark.asyncio
 async def test_aclosing_example() -> None:
-    from streamable._tools._context import aclosing
+    from streamable._tools._closing import aclosing
 
     s = stream(range(10)).do(asyncio.sleep, concurrency=4)
     async with aclosing(s.__aiter__()) as it:
