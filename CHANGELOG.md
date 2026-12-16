@@ -2,6 +2,15 @@
 
 `streamable` follows *MAJOR.MINOR.PATCH* semantic versioning, expect breaking changes only in *MAJOR* version bumps (though typing-only changes can occur in *MINOR* bumps).
 
+## [2.2.0]
+
+- propagate context variables into:
+  - the background thread spawned by:
+    - `.buffer`
+    - `.group` with `within`
+    - `.observe` with `every: timedelta`
+  - the worker threads of a `ThreadPoolExecutor` (but not its sub-classes) used by concurrent `.map`/`.do`/`.flatten`
+
 ## [2.1.0]
 
 - `.__iter__` now returns a `streamable.stream_iterator` exposing a `.close()` method.

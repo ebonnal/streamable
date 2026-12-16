@@ -2,7 +2,9 @@ import asyncio
 import copy
 import queue
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import timedelta
 from typing import (
     Any,
@@ -593,3 +595,38 @@ def test_async_callable_recognition() -> None:
 
         marked_wrapped_async_str = markcoroutinefunction(wrapped_async_str)
         assert list(stream(range(3)).map(marked_wrapped_async_str)) == ["0", "1", "2"]
+
+
+@pytest.mark.parametrize(
+    "get_stream",
+    (
+        lambda fn: ints.map(fn, concurrency=2),
+        lambda fn: ints.map(fn, concurrency=2).buffer(1),
+        lambda fn: ints.map(lambda i: map(fn, (i,))).flatten(concurrency=2),
+    ),
+)
+@pytest.mark.parametrize("itype", ITERABLE_TYPES)
+def test_context_propagation_into_workers(
+    itype: IterableType, get_stream: Callable[..., stream]
+) -> None:
+    context_var: ContextVar[str] = ContextVar("test_context_propagation_into_workers")
+    context_var.set("var_value")
+    assert alist_or_list(get_stream(context_var.get), itype) == ["var_value"] * N
+
+
+def test_observe_context_propagation_into_workers() -> None:
+    context_var: ContextVar[str] = ContextVar(
+        "test_observe_context_propagation_into_workers"
+    )
+    context_var.set("var_value")
+    src = range(4)
+    observations: List[str] = []
+    assert list(
+        stream(src)
+        .do(lambda _: time.sleep(0.01))
+        .observe(
+            every=timedelta(seconds=10),
+            do=lambda obs: observations.append(context_var.get()),
+        )
+    ) == list(src)
+    assert observations == ["var_value", "var_value"]

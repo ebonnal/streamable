@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from concurrent import futures
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import suppress
-from threading import Event, Semaphore, Thread
+from threading import Event, Semaphore
 from typing import (
     AsyncIterable,
     Callable,
@@ -25,6 +25,7 @@ from typing import (
     cast,
 )
 
+from streamable._tools._context import daemon_thread_with_context, submit_with_context
 from streamable._tools._error import ExceptionContainer
 from streamable._tools._future import (
     FailedFuture,
@@ -106,7 +107,7 @@ class _Puller(Generic[T]):
         self.event = Event()
         self._semaphore = Semaphore(ahead_pulls)
         self._stopped: bool = False
-        self._pulling_thread = Thread(target=self._pulling, daemon=True)
+        self._pulling_thread = daemon_thread_with_context(self._pulling)
 
     @property
     def started(self) -> bool:
@@ -813,15 +814,12 @@ class EveryIntervalObserveIterator(_BaseObserveIterator[T]):
             self._stopped.set()
             self._thread_is_done.set()
             return
-        Thread(
-            target=self._observer,
-            args=(
-                weakref.ref(self),
-                self.every.total_seconds(),
-                self._stopped,
-                self._thread_is_done,
-            ),
-            daemon=True,
+        daemon_thread_with_context(
+            self._observer,
+            weakref.ref(self),
+            self.every.total_seconds(),
+            self._stopped,
+            self._thread_is_done,
         ).start()
         super()._activate()
 
@@ -987,7 +985,7 @@ class ConcurrentMapIterator(_ConcurrentIterator[T, U]):
             return None
         except Exception as e:
             return FailedFuture(e)
-        return self._lazy_executor.submit(self.into, elem)
+        return submit_with_context(self._lazy_executor, self.into, elem)
 
     def _upstream_buffer_or_result_ready(self) -> bool:
         return (
@@ -1056,7 +1054,7 @@ class ConcurrentFlattenIterator(
         super().__init__(upstream, concurrency)
 
     def _launch_task_from_iter(self, iterator: ClosableIterator[T]) -> "Future[T]":
-        return self._lazy_executor.submit(next, iterator, STOP_ITERATION)
+        return submit_with_context(self._lazy_executor, next, iterator, STOP_ITERATION)
 
     def _launch_task_from_next_iter(
         self,

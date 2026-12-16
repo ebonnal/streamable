@@ -1,22 +1,31 @@
-import sys
-from typing import AsyncContextManager, TypeVar
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from contextvars import copy_context
+from threading import Thread
+from typing import TYPE_CHECKING, Callable, TypeVar
+
+if TYPE_CHECKING:
+    from typing import ParamSpec
+
+    P = ParamSpec("P")
 
 T = TypeVar("T")
 
 
-if sys.version_info >= (3, 10):
-    from contextlib import aclosing
-else:  # pragma: no cover
-    from streamable._tools._iter import AsyncClosable
+def submit_with_context(
+    executor: Executor, func: "Callable[P, T]", *args: "P.args", **kwargs: "P.kwargs"
+) -> "Future[T]":
+    if type(executor) is not ThreadPoolExecutor:
+        return executor.submit(func, *args, **kwargs)
+    context = copy_context()
+    return executor.submit(lambda: context.run(func, *args, **kwargs))
 
-    class aclosing(AsyncContextManager):
-        __slots__ = ("thing",)
 
-        def __init__(self, thing: AsyncClosable):
-            self.thing = thing
-
-        async def __aenter__(self):
-            return self.thing
-
-        async def __aexit__(self, *exc_info):
-            await self.thing.aclose()
+def daemon_thread_with_context(
+    target: "Callable[P, object]", *args: "P.args", **kwargs: "P.kwargs"
+) -> Thread:
+    return Thread(
+        target=copy_context().run,
+        args=(target, *args),
+        kwargs=kwargs,
+        daemon=True,
+    )
