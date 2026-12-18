@@ -684,7 +684,7 @@ class stream(Iterable[T], AsyncIterable[T], Awaitable["stream[T]"]):
 
         - Preserve upstream order unless you set ``as_completed=True``.
 
-        - Only about ``concurrency`` upstream elements are in-flight for processing: an upstream element is only pulled right before yielding the next done element. If the upstream is slow, that can delay the yielding of already done elements, unless you place a ``.buffer`` directly before this ``.do`` to decouple upstream and downstream rates.
+        - Only about ``concurrency`` upstream elements are in-flight for processing: an upstream element is only pulled right before yielding the next done element. If the upstream is slow, that can delay the yielding of already done elements.
 
 
         Args:
@@ -896,7 +896,7 @@ class stream(Iterable[T], AsyncIterable[T], Awaitable["stream[T]"]):
 
         - Preserve upstream order unless you set ``as_completed=True``.
 
-        - Only about ``concurrency`` upstream elements are in-flight for processing: an upstream element is only pulled right before yielding the next result. If the upstream is slow, that can delay the yielding of already available results, unless you place a ``.buffer`` directly before this ``.map`` to decouple upstream and downstream rates.
+        - Only about ``concurrency`` upstream elements are in-flight for processing: an upstream element is only pulled right before yielding the next result. If the upstream is slow, that can delay the yielding of already available results.
 
 
         Args:

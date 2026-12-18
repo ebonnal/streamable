@@ -1,13 +1,11 @@
-from abc import abstractmethod
 from concurrent import futures
 from concurrent.futures import Future, wait
 from queue import Queue
-from threading import Event, Lock
+from threading import Lock
 from typing import (
     Dict,
     Iterable,
     Iterator,
-    Optional,
     Sized,
     TypeVar,
     Union,
@@ -47,20 +45,13 @@ class FutureResults(Iterator[T], Sized):
     Iterator over added futures' results. Supports adding new futures after iteration started.
     """
 
-    __slots__ = ("event", "_futures")
+    __slots__ = ("_futures",)
 
-    def __init__(self, event: Optional[Event] = None) -> None:
-        self.event: Optional[Event] = event
+    def __init__(self) -> None:
         self._futures: Dict["Future[T]", object] = {}
-
-    @abstractmethod
-    def next_is_ready(self) -> bool: ...
 
     def add(self, future: "Future[T]") -> None:
         self._futures[future] = None
-        if self.event is not None:
-            event = self.event
-            future.add_done_callback(lambda _: event.set())
 
     def __len__(self) -> int:
         return len(self._futures)
@@ -83,14 +74,8 @@ class FIFOFutureResults(FutureResults[T]):
 
     __slots__ = ()
 
-    def _oldest(self) -> "Future[T]":
-        return next(iter(self._futures))
-
-    def next_is_ready(self) -> bool:
-        return len(self._futures) > 0 and self._oldest().done()
-
     def __next__(self) -> T:
-        future = self._oldest()
+        future = next(iter(self._futures))
         wait((future,))
         try:
             return future.result()
@@ -106,15 +91,12 @@ class FDFOFutureResults(FutureResults[T]):
 
     __slots__ = ("_done_futures", "_cleared", "_lock")
 
-    def __init__(self, event: Optional[Event] = None) -> None:
-        super().__init__(event)
+    def __init__(self) -> None:
+        super().__init__()
         self._done_futures: "Queue[Future[T]]" = Queue()
         # flag to ensure that done callbacks do not enqueue futures post-clear
         self._cleared: bool = False
         self._lock = Lock()
-
-    def next_is_ready(self) -> bool:
-        return any(fut.done() for fut in self._futures)
 
     def clear(self) -> None:
         super().clear()
