@@ -447,7 +447,12 @@ async def test_map_async_upstream_base_exception_and_single_worker_executor() ->
             await it2.__anext__()
     assert_only_current_task_is_alive()
 
-    # 3. Dropping iterator on the same tick an in-flight upstream pull resolves launches no extra call
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+async def test_map_async_dropped_same_tick_as_upstream_resolve_does_not_launch() -> (
+    None
+):
     gate: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
     waiting = asyncio.Event()
     launched: List[int] = []
@@ -462,11 +467,11 @@ async def test_map_async_upstream_base_exception_and_single_worker_executor() ->
         return x
 
     ag = gated_upstream()
-    it3 = stream(ag).map(record, concurrency=2).__aiter__()
-    assert await it3.__anext__() == 0
+    it = stream(ag).map(record, concurrency=2).__aiter__()
+    assert await it.__anext__() == 0
     await waiting.wait()
     gate.set_result(1)
-    del it3
+    del it
     await asyncio.sleep(0)
     assert launched == [0]
     await ag.aclose()
