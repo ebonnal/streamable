@@ -7,7 +7,10 @@ from collections import defaultdict, deque
 from concurrent import futures
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
 from typing import (
+    TYPE_CHECKING,
+    Any,
     AsyncIterable,
     AsyncIterator,
     Callable,
@@ -16,6 +19,7 @@ from typing import (
     Generic,
     Iterable,
     List,
+    NoReturn,
     Optional,
     Tuple,
     Type,
@@ -38,6 +42,7 @@ from streamable._tools._async import (
     semaphored,
 )
 from streamable._tools._error import ExceptionContainer
+from streamable._tools._func import suppressing
 from streamable._tools._iter import (
     ClosableAsyncIterator,
     GuardedAsyncIterator,
@@ -96,7 +101,6 @@ class _Puller(Generic[T]):
     __slots__ = (
         "upstream",
         "elems",
-        "event",
         "_semaphore",
         "_pulling_task",
         "_stopper_task",
@@ -110,7 +114,6 @@ class _Puller(Generic[T]):
     ) -> None:
         self.upstream = upstream
         self.elems: "asyncio.Queue[Union[T, ExceptionContainer]]" = asyncio.Queue()
-        self.event = asyncio.Event()
         self._semaphore = asyncio.Semaphore(ahead_pulls)
         self._stopped = False
         self._stopper_task = asyncio.create_task(self._stopper())
@@ -136,16 +139,13 @@ class _Puller(Generic[T]):
             while not self._stopped:
                 try:
                     self.elems.put_nowait(await self.upstream.__anext__())
-                    self.event.set()
                 except StopAsyncIteration:
                     self.stop()
                     self.elems.put_nowait(STOP_ITERATION)
-                    self.event.set()
                     continue
                 except BaseException as e:
                     if not self._stopped:
                         self.elems.put_nowait(ExceptionContainer(e))
-                        self.event.set()
                 await self._ask_to_pull()
         except asyncio.CancelledError:
             # gentle exit to avoid ref cycle, safe to not propagate
@@ -232,9 +232,6 @@ class BufferAsyncIterator(_PullerBasedAsyncIterator[T, T]):
         up_to: int,
     ) -> None:
         super().__init__(upstream, up_to)
-
-    def next_is_ready(self) -> bool:
-        return self._stopped or self.lazy_puller.elems.qsize() > 0
 
     async def __anext__(self) -> T:
         if self._stopped:
@@ -965,8 +962,121 @@ class _ConcurrentAsyncIterator(_BaseOperationAsyncIterator[T, U]):
         self._safe_shutdown_executor(wait=False)
 
 
+class _Feeder(Generic[T, U]):
+    """
+    Pulls a concurrent operator's upstream in a background task while it holds fewer than
+    `room` items, and launches each element's task as soon as it is pulled:
+    a slow upstream pull never delays a result that is already done.
+
+    One task per iteration, whatever the number of elements. It does not reference the
+    operator iterator, so that a dropped operator iterator still gets `__del__`-ed.
+    """
+
+    __slots__ = (
+        "_upstream",
+        "_launch",
+        "_on_item",
+        "_on_error",
+        "_notify",
+        "_room",
+        "_stopped",
+        "_task",
+        "base_exceptions",
+        "done",
+    )
+
+    def __init__(
+        self,
+        upstream: AsyncIterator[T],
+        launch: Callable[[T], U],
+        on_item: Callable[[U], None],
+        on_error: Callable[[Exception], U],
+        notify: Callable[[], None],
+        room: int,
+    ) -> None:
+        self._upstream = upstream
+        self._launch = launch
+        self._on_item = on_item
+        self._on_error = on_error
+        self._notify = notify
+        # a slot is taken by each pull and freed once its outcome is taken by the client
+        self._room = asyncio.Semaphore(room)
+        self._stopped = False
+        # `BaseException`s raised by upstream, raised before the results
+        # as they were when the client pulled upstream itself
+        self.base_exceptions: Deque[BaseException] = deque()
+        self.done = False
+        self._task = asyncio.create_task(self._feeding())
+
+    def free_slot(self) -> None:
+        self._room.release()
+
+    def raise_base_exception(self) -> NoReturn:
+        # no local variable: the raised exception's frames must not reference it
+        raise self.base_exceptions.popleft()
+
+    async def _feeding(self) -> None:
+        try:
+            while True:
+                await self._room.acquire()
+                if self._stopped:
+                    break
+                try:
+                    elem = await self._upstream.__anext__()
+                    try:
+                        if self._stopped:
+                            break
+                        item = self._launch(elem)
+                    finally:
+                        del elem
+                except StopAsyncIteration:
+                    break
+                except BaseException as e:
+                    if self._stopped:
+                        break
+                    if not isinstance(e, Exception):
+                        self.base_exceptions.append(e)
+                        self._notify()
+                        continue
+                    item = self._on_error(e)
+                self._on_item(item)
+                del item
+        except asyncio.CancelledError:
+            # gentle exit to avoid ref cycle, safe to not propagate
+            # the cancellation because this task is never awaited
+            pass
+        finally:
+            self.done = True
+            self._notify()
+
+    async def stop(self) -> None:
+        self._stopped = True
+        self.base_exceptions.clear()
+        await ensure_done(self._task, cancel=True)
+
+    def stop_threadsafe(self) -> None:
+        self._stopped = True
+        self.base_exceptions.clear()
+        cancel_threadsafe(self._task)
+
+
+# module-level launchers, bound with `partial`: they must not reference the map iterator
+
+
+def _launch_semaphored(
+    into: AsyncCallable[T, U], semaphore: asyncio.Semaphore, elem: T
+) -> "asyncio.Task[U]":
+    return asyncio.create_task(semaphored(into, elem, semaphore))
+
+
+def _launch_in_executor(
+    executor: Executor, into: Callable[[T], U], elem: T
+) -> "futures.Future[U]":
+    return executor.submit(into, elem)
+
+
 class _ConcurrentMapAsyncIterator(_ConcurrentAsyncIterator[T, U]):
-    __slots__ = ("as_completed", "_future_results")
+    __slots__ = ("as_completed", "_future_results", "_feeder", "_slot_taken")
 
     def __init__(
         self,
@@ -976,84 +1086,88 @@ class _ConcurrentMapAsyncIterator(_ConcurrentAsyncIterator[T, U]):
     ) -> None:
         self.as_completed = as_completed
         self._future_results: Optional[FutureResults[U]] = None
+        self._feeder: "Optional[_Feeder[T, Union[asyncio.Future[U], futures.Future[U]]]]" = None
+        # whether the last `__anext__` took a slot, freed at the next `__anext__`
+        # so that upstream is pulled when the client asks for the next result
+        self._slot_taken = False
         super().__init__(upstream, concurrency)
 
     @property
     def _lazy_future_results(self) -> FutureResults[U]:
         if self._future_results is None:
             self._future_results = (
-                FDFOFutureResults if self.as_completed else FIFOFutureResults
-            )(
-                self.upstream.lazy_puller.event
-                if isinstance(self.upstream, BufferAsyncIterator)
-                else None
+                FDFOFutureResults() if self.as_completed else FIFOFutureResults()
             )
         return self._future_results
 
-    @abstractmethod
-    def _launch_task(
-        self, elem: T
-    ) -> "Union[asyncio.Future[U], futures.Future[U]]": ...
-
-    async def _next_future(
+    @property
+    def _lazy_feeder(
         self,
-    ) -> "Optional[Union[asyncio.Future[U], futures.Future[U]]]":
-        try:
-            elem = await self.upstream.__anext__()
-        except StopAsyncIteration:
-            return None
-        except Exception as e:
-            return FailedFuture(e)
-        return self._launch_task(elem)
+    ) -> "_Feeder[T, Union[asyncio.Future[U], futures.Future[U]]]":
+        if self._feeder is None:
+            results = self._lazy_future_results
+            self._feeder = _Feeder(
+                self.upstream,
+                self._launcher(),
+                results.add,
+                FailedFuture,
+                results.notify,
+                self.concurrency + 1,
+            )
+        return self._feeder
 
-    def _upstream_buffer_or_result_ready(self) -> bool:
-        return (
-            self._upstream_buffer_ready() or self._lazy_future_results.next_is_ready()
-        )
-
-    def _upstream_buffer_ready(self) -> bool:
-        return cast(BufferAsyncIterator, self.upstream).next_is_ready()
+    @abstractmethod
+    def _launcher(
+        self,
+    ) -> "Callable[[T], Union[asyncio.Future[U], futures.Future[U]]]":
+        """
+        Launches an element's task. Does not reference `self`:
+        the feeder's task must not keep this iterator alive.
+        """
 
     async def __anext__(self) -> U:
         if self._stopped:
             raise StopAsyncIteration
-        future_results = self._lazy_future_results
-        while len(future_results) < self.concurrency + 1:
-            if future_results.event is not None:
-                while True:
-                    future_results.event.clear()
-                    if self._upstream_buffer_or_result_ready():
-                        break
-                    await future_results.event.wait()
-                if not self._upstream_buffer_ready():
-                    break
-            future = await self._next_future()
-            if future is None:
-                # no more tasks to queue
-                break
-            future_results.add(future)
-            del future
-        if not future_results:
-            await self._terminate()
-            return await self.__anext__()
-        return await future_results.__anext__()
+        results = self._lazy_future_results
+        feeder = self._lazy_feeder
+        if self._slot_taken:
+            self._slot_taken = False
+            feeder.free_slot()
+            if not feeder.done:
+                # one event loop cycle for the feeder to pull an upstream element available
+                # right away before a result is yielded, as when the client pulled upstream
+                # itself; a slow pull goes on in the background
+                await asyncio.sleep(0)
+        while not (feeder.base_exceptions or results.next_is_ready()):
+            if feeder.done and not results:
+                await self._terminate()
+                raise StopAsyncIteration
+            await results.wait_change()
+        self._slot_taken = True
+        if feeder.base_exceptions:
+            feeder.raise_base_exception()
+        return await results.__anext__()
 
     async def _terminate(self) -> None:
         self._stopped = True
-        if self._future_results:
+        if self._feeder:
+            await self._feeder.stop()
+        if self._future_results is not None:
             self._future_results.cancel()
             await self._future_results.gather()
             self._future_results.clear()
         self._safe_shutdown_executor()
 
     def _cancel_threadsafe(self) -> None:
-        if self._future_results:
+        if self._feeder:
+            self._feeder.stop_threadsafe()
+        if self._future_results is not None:
             self._future_results.cancel_threadsafe()
             self._future_results.clear()
 
 
 class AsyncConcurrentMapAsyncIterator(_ConcurrentMapAsyncIterator[T, U]):
-    __slots__ = ("into", "_semaphore")
+    __slots__ = ("into",)
 
     def __init__(
         self,
@@ -1063,17 +1177,12 @@ class AsyncConcurrentMapAsyncIterator(_ConcurrentMapAsyncIterator[T, U]):
         as_completed: bool,
     ) -> None:
         self.into = into
-        self._semaphore: Optional[asyncio.Semaphore] = None
         super().__init__(upstream, concurrency, as_completed)
 
-    @property
-    def _lazy_semaphore(self) -> asyncio.Semaphore:
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(self.concurrency)
-        return self._semaphore
-
-    def _launch_task(self, elem: T) -> "asyncio.Future[U]":
-        return asyncio.create_task(semaphored(self.into, elem, self._lazy_semaphore))
+    def _launcher(self) -> Callable[[T], "asyncio.Future[U]"]:
+        return partial(
+            _launch_semaphored, self.into, asyncio.Semaphore(self.concurrency)
+        )
 
 
 class ExecutorConcurrentMapAsyncIterator(_ConcurrentMapAsyncIterator[T, U]):
@@ -1089,8 +1198,58 @@ class ExecutorConcurrentMapAsyncIterator(_ConcurrentMapAsyncIterator[T, U]):
         self.into = into
         super().__init__(upstream, concurrency, as_completed)
 
-    def _launch_task(self, elem: T) -> "futures.Future[U]":
-        return self._lazy_executor.submit(self.into, elem)
+    def _launcher(self) -> Callable[[T], "futures.Future[U]"]:
+        return partial(_launch_in_executor, self._lazy_executor, self.into)
+
+
+if TYPE_CHECKING:  # pragma: no cover
+    _Iterator = Union[GuardedAsyncIterator[T], GuardedIterator[T]]
+    _Future = Union[asyncio.Future[T], futures.Future[T]]
+    _Entry = Tuple[Optional[_Iterator[T]], _Future[T]]
+
+
+def _notify_when_done(future: "_Future[T]", changed: asyncio.Event) -> None:
+    if isinstance(future, futures.Future):
+        loop = asyncio.get_running_loop()
+        future.add_done_callback(
+            lambda _: suppressing(RuntimeError, loop.call_soon_threadsafe, changed.set)
+        )
+    else:
+        future.add_done_callback(lambda _: changed.set())
+
+
+# module-level launchers, bound with `partial`: they must not reference the flatten iterator
+
+
+def _launch_next(
+    executor: Executor, changed: asyncio.Event, iterator: "_Iterator[T]"
+) -> "_Future[T]":
+    future: "_Future[T]"
+    if isinstance(iterator, GuardedAsyncIterator):
+        future = asyncio.create_task(anext(iterator, STOP_ITERATION))
+    else:
+        future = executor.submit(next, iterator, STOP_ITERATION)
+    _notify_when_done(future, changed)
+    return future
+
+
+def _launch_entry(
+    executor: Executor,
+    changed: asyncio.Event,
+    iterable: Union[Iterable[T], AsyncIterable[T]],
+) -> "_Entry[T]":
+    validate_iterable(iterable)
+    iterator: "_Iterator[T]" = (
+        GuardedAsyncIterator(iterable)
+        if isinstance(iterable, AsyncIterable)
+        else GuardedIterator(iterable)
+    )
+    return (iterator, _launch_next(executor, changed, iterator))
+
+
+def _failed_entry(changed: asyncio.Event, exception: Exception) -> "_Entry[Any]":
+    changed.set()
+    return (None, FailedFuture(exception))
 
 
 class ConcurrentFlattenAsyncIterator(
@@ -1099,6 +1258,9 @@ class ConcurrentFlattenAsyncIterator(
     __slots__ = (
         "as_completed",
         "_iterators_and_futures",
+        "_changed",
+        "_feeder",
+        "_slots_to_free",
     )
 
     def __init__(
@@ -1108,70 +1270,69 @@ class ConcurrentFlattenAsyncIterator(
         as_completed: bool = False,
     ) -> None:
         self.as_completed = as_completed
-        self._iterators_and_futures: Deque[
-            Tuple[
-                Union[GuardedAsyncIterator[T], GuardedIterator[T], None],
-                "Union[asyncio.Future[T], futures.Future[T]]",
-            ]
-        ] = deque()
+        self._iterators_and_futures: "Deque[_Entry[T]]" = deque()
+        self._changed: Optional[asyncio.Event] = None
+        self._feeder: "Optional[_Feeder[Union[Iterable[T], AsyncIterable[T]], _Entry[T]]]" = None
+        # slots of entries taken without relaunch, freed at the start of the next pick
+        self._slots_to_free = 0
         super().__init__(upstream, concurrency)
 
-    def _launch_task_from_iter(
-        self, iterator: Union[GuardedAsyncIterator[T], GuardedIterator[T]]
-    ) -> "Union[asyncio.Future[T], futures.Future[T]]":
-        if isinstance(iterator, GuardedAsyncIterator):
-            return asyncio.create_task(anext(iterator, STOP_ITERATION))
-        return self._lazy_executor.submit(next, iterator, STOP_ITERATION)
-
-    async def _launch_task_from_next_iter(
+    @property
+    def _lazy_feeder(
         self,
-    ) -> Optional[
-        Tuple[
-            Union[GuardedAsyncIterator[T], GuardedIterator[T], None],
-            "Union[asyncio.Future[T], futures.Future[T]]",
-        ]
-    ]:
-        try:
-            iterable = await self.upstream.__anext__()
-            validate_iterable(iterable)
-            iterator: Union[GuardedAsyncIterator[T], GuardedIterator[T]] = (
-                GuardedAsyncIterator(iterable)
-                if isinstance(iterable, AsyncIterable)
-                else GuardedIterator(iterable)
+    ) -> "_Feeder[Union[Iterable[T], AsyncIterable[T]], _Entry[T]]":
+        if self._feeder is None:
+            # created inside the running loop, as asyncio primitives must be on 3.8/3.9
+            self._changed = asyncio.Event()
+            self._feeder = _Feeder(
+                self.upstream,
+                partial(_launch_entry, self._lazy_executor, self._changed),
+                self._iterators_and_futures.append,
+                partial(_failed_entry, self._changed),
+                self._changed.set,
+                self.concurrency,
             )
-        except StopAsyncIteration:
+        return self._feeder
+
+    def _ready_entry_index(self) -> Optional[int]:
+        if not self._iterators_and_futures:
             return None
-        except Exception as e:
-            return (None, FailedFuture(e))
-        return (iterator, self._launch_task_from_iter(iterator))
+        if not self.as_completed:
+            return 0 if self._iterators_and_futures[0][1].done() else None
+        for index, (_, future) in enumerate(self._iterators_and_futures):
+            if future.done():
+                return index
+        return None
 
     async def __anext__(self) -> T:
         while True:
             if self._stopped:
                 raise StopAsyncIteration
-            while len(self._iterators_and_futures) < self.concurrency:
-                iterator_and_future = await self._launch_task_from_next_iter()
-                if iterator_and_future is None:
-                    # no more tasks to queue
-                    break
-                self._iterators_and_futures.append(iterator_and_future)
-                del iterator_and_future
-            if not self._iterators_and_futures:
-                await self._terminate()
-                continue
-            if self.as_completed:
-                await ensure_done(
-                    (fut for _, fut in self._iterators_and_futures),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                iterator, future = next(
-                    (it, fut) for it, fut in self._iterators_and_futures if fut.done()
-                )
-                self._iterators_and_futures.remove((iterator, future))
-            else:
-                iterator, future = self._iterators_and_futures[0]
-                await ensure_done(future)
-                self._iterators_and_futures.popleft()
+            feeder = self._lazy_feeder
+            changed = cast(asyncio.Event, self._changed)
+            if self._slots_to_free:
+                for _ in range(self._slots_to_free):
+                    feeder.free_slot()
+                self._slots_to_free = 0
+                if not feeder.done:
+                    # one event loop cycle for the feeder to pull an iterable available right
+                    # away, as when the client pulled upstream itself
+                    await asyncio.sleep(0)
+            index = self._ready_entry_index()
+            while not feeder.base_exceptions and index is None:
+                if feeder.done and not self._iterators_and_futures:
+                    await self._terminate()
+                    raise StopAsyncIteration
+                # nothing runs between the checks above and this clear: no lost wake-up
+                changed.clear()
+                await changed.wait()
+                index = self._ready_entry_index()
+            if feeder.base_exceptions:
+                # `_Feeder` keeps the slot on BaseException: free it at the next `__anext__`
+                self._slots_to_free += 1
+                feeder.raise_base_exception()
+            iterator, future = self._iterators_and_futures[cast(int, index)]
+            del self._iterators_and_futures[cast(int, index)]
             try:
                 elem = future.result()
                 if elem is STOP_ITERATION:
@@ -1180,13 +1341,21 @@ class ConcurrentFlattenAsyncIterator(
                 return elem
             finally:
                 del future
-                if iterator is not None:
+                if iterator is None:
+                    # an exhausted inner iterator, or a failed upstream pull
+                    self._slots_to_free += 1
+                else:
                     self._iterators_and_futures.append(
-                        (iterator, self._launch_task_from_iter(iterator))
+                        (
+                            iterator,
+                            _launch_next(self._lazy_executor, changed, iterator),
+                        )
                     )
 
     async def _terminate(self) -> None:
         self._stopped = True
+        if self._feeder:
+            await self._feeder.stop()
         await ensure_done((fut for _, fut in self._iterators_and_futures), cancel=True)
         for iterator, _ in self._iterators_and_futures:
             if isinstance(iterator, GuardedAsyncIterator):
@@ -1202,4 +1371,7 @@ class ConcurrentFlattenAsyncIterator(
         self._safe_shutdown_executor()
 
     def _cancel_threadsafe(self) -> None:
+        if self._feeder:
+            self._feeder.stop_threadsafe()
         cancel_threadsafe(future for _, future in self._iterators_and_futures)
+        self._iterators_and_futures.clear()

@@ -145,16 +145,23 @@ class FailedFuture(asyncio.Future):
 class FutureResults(AsyncIterator[T], Sized):
     """
     Iterator over added futures' results. Supports adding new futures after iteration started.
+
+    One `asyncio.Event` for all the waits: set when an added future gets done or on `.notify`.
+    The waiter checks the state it waits on before `.wait_change`: in a single event loop
+    nothing runs between that check and the event's clear, so no wake-up is lost.
     """
 
-    __slots__ = ("event", "_futures")
+    __slots__ = ("_futures", "_cleared", "_changed")
 
-    def __init__(self, event: Optional[asyncio.Event] = None) -> None:
-        self.event: Optional[asyncio.Event] = event
+    def __init__(self) -> None:
         self._futures: Dict["Union[asyncio.Future[T], futures.Future[T]]", object] = {}
+        # flag to ensure that done callbacks do not act on futures post-clear
+        self._cleared = False
+        self._changed = asyncio.Event()
 
     @abstractmethod
-    def next_is_ready(self) -> bool: ...
+    def next_is_ready(self) -> bool:
+        """Whether `__anext__` would return or raise without waiting."""
 
     def _add_done_callback(
         self,
@@ -172,10 +179,30 @@ class FutureResults(AsyncIterator[T], Sized):
             future.add_done_callback(done_callback)
 
     def add(self, future: "Union[asyncio.Future[T], futures.Future[T]]") -> None:
+        if self._cleared:
+            # added by a pull that completed while stopping: it would never be awaited
+            future.cancel()
+            return
         self._futures[future] = None
-        if self.event is not None:
-            event = self.event
-            self._add_done_callback(future, lambda _: event.set())
+        self._add_done_callback(future, self._done_callback)
+
+    def _done_callback(
+        self, future: "Union[asyncio.Future[T], futures.Future[T]]"
+    ) -> None:
+        if not self._cleared:
+            self._changed.set()
+
+    def notify(self) -> None:
+        """Wakes up `.wait_change`."""
+        self._changed.set()
+
+    async def wait_change(self) -> None:
+        """
+        Waits for a future to get done or for a `.notify`.
+        The caller checks the state it waits on right before calling.
+        """
+        self._changed.clear()
+        await self._changed.wait()
 
     def __len__(self) -> int:
         return len(self._futures)
@@ -192,6 +219,7 @@ class FutureResults(AsyncIterator[T], Sized):
 
     def clear(self) -> None:
         self._futures.clear()
+        self._cleared = True
 
 
 class FIFOFutureResults(FutureResults[T]):
@@ -222,20 +250,19 @@ class FDFOFutureResults(FutureResults[T]):
     First Done First Out
     """
 
-    __slots__ = ("_done_futures", "_cleared")
+    __slots__ = ("_done_futures",)
 
-    def __init__(self, event: Optional[asyncio.Event] = None) -> None:
-        super().__init__(event)
+    def __init__(self) -> None:
+        super().__init__()
         self._done_futures: "asyncio.Queue[Union[asyncio.Future[T], futures.Future[T]]]" = asyncio.Queue()
-        # flag to ensure that done callbacks do not enqueue futures post-clear
-        self._cleared = False
 
     def next_is_ready(self) -> bool:
-        return any(fut.done() for fut in self._futures)
+        # the queue, not `any(fut.done() ...)`: `__anext__` reads the queue, which a done
+        # future enters only once its done callback ran
+        return not self._done_futures.empty()
 
     def clear(self) -> None:
         super().clear()
-        self._cleared = True
         while not self._done_futures.empty():
             self._done_futures.get_nowait()
 
@@ -244,10 +271,7 @@ class FDFOFutureResults(FutureResults[T]):
     ) -> None:
         if not self._cleared:
             self._done_futures.put_nowait(future)
-
-    def add(self, future: "Union[asyncio.Future[T], futures.Future[T]]") -> None:
-        super().add(future)
-        self._add_done_callback(future, self._done_callback)
+        super()._done_callback(future)
 
     async def __anext__(self) -> T:
         done_future = await self._done_futures.get()

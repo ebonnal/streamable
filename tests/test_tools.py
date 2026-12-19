@@ -20,6 +20,7 @@ from typing import (
 import pytest
 
 from streamable import star, stream
+from streamable._aiterators import _Feeder
 from streamable._tools import _afuture, _future
 from streamable._tools._async import is_async_callable, safe_get_event_loop
 from streamable._tools._func import sidify, suppressing
@@ -28,7 +29,7 @@ from streamable._tools._logging import logfmt_str_escape, setup_logger
 from tests.tools.error import TestError, collecting_unraisables
 from tests.tools.func import async_identity, identity, run_in_thread, throw
 from tests.tools.iter import to_aiter
-from tests.tools.loop import advance_cycles
+from tests.tools.loop import advance_cycles, assert_only_current_task_is_alive
 from tests.tools.monitor import (
     CloseFailingMonitoredIntAsyncIterable,
     MonitoredIntAsyncIterable,
@@ -159,6 +160,33 @@ async def test_cancel_threadsafe_reads_done_futures_errors() -> None:
     assert not failed._log_traceback
 
 
+@pytest.mark.asyncio
+async def test_ensure_done_first_completed_closes_pending_signal_async() -> None:
+    loop = asyncio.get_running_loop()
+
+    done_fut: "asyncio.Future[int]" = loop.create_future()
+    done_fut.set_result(1)
+    pending_thread_fut: "Future[int]" = Future()
+    assert (
+        await _afuture.ensure_done(
+            [done_fut, pending_thread_fut],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        is False
+    )
+
+    soon_fut: "asyncio.Future[int]" = loop.create_future()
+    loop.call_soon(soon_fut.set_result, 2)
+    assert (
+        await _afuture.ensure_done(
+            [soon_fut, pending_thread_fut],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        is False
+    )
+    assert pending_thread_fut._done_callbacks == []  # type: ignore
+
+
 def test_map_fdfo_late_arriving_done_future_is_dropped() -> None:
     future_results: _future.FDFOFutureResults[int] = _future.FDFOFutureResults()
     future: "Future[int]" = Future()
@@ -180,6 +208,156 @@ async def test_map_fdfo_late_arriving_done_future_is_dropped_async() -> None:
     future.set_result(0)
     # that newly done future is dropped and not stored
     assert future_results._done_futures.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_next_is_ready_and_wait_change_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    loop = asyncio.get_running_loop()
+    future_results = future_results_cls()
+    assert future_results.next_is_ready() is False
+
+    f1: "asyncio.Future[int]" = loop.create_future()
+    f2: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f1)
+    future_results.add(f2)
+    f2.set_result(2)
+    await asyncio.sleep(0)
+    assert future_results.next_is_ready() is (
+        future_results_cls is _afuture.FDFOFutureResults
+    )
+
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    future_results.notify()
+    await waiter
+
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    f1.set_result(1)
+    await waiter
+    assert future_results.next_is_ready() is True
+
+    thread_future: "Future[int]" = Future()
+    future_results.add(thread_future)
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    run_in_thread(thread_future.set_result, 3)
+    await waiter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_add_post_clear_cancels_future_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    future_results = future_results_cls()
+    future: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
+    future_results.clear()
+    future_results.add(future)
+    assert future.cancelled() is True
+    assert len(future_results) == 0
+    assert future_results.next_is_ready() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_anext_cancel_gather_clear_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    loop = asyncio.get_running_loop()
+    future_results = future_results_cls()
+    f1: "asyncio.Future[int]" = loop.create_future()
+    f2: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f1)
+    future_results.add(f2)
+    f1.set_result(1)
+    f2.set_result(2)
+    await asyncio.sleep(0)
+    assert await future_results.__anext__() == 1
+    assert len(future_results) == 1
+
+    f3: "asyncio.Future[int]" = loop.create_future()
+    f4: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f3)
+    future_results.add(f4)
+    future_results.cancel()
+    future_results.cancel_threadsafe()
+    await future_results.gather()
+    assert f3.cancelled() and f4.cancelled()
+    future_results.clear()
+    assert len(future_results) == 0
+    assert future_results.next_is_ready() is False
+
+
+@pytest.mark.asyncio
+async def test_feeder_stop_before_pull_does_not_pull_upstream() -> None:
+    pulls = 0
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        nonlocal pulls
+        pulls += 1
+        yield 0
+
+    launched: List[int] = []
+    feeder: "_Feeder[int, None]" = _Feeder(
+        upstream(),
+        launched.append,
+        lambda _: None,
+        lambda _: None,
+        lambda: None,
+        room=2,
+    )
+    feeder.stop_threadsafe()
+    await asyncio.sleep(0)
+    assert pulls == 0
+    assert launched == []
+    assert feeder.done is True
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_feeder_stop_same_tick_as_upstream_resolve_does_not_launch() -> None:
+    loop = asyncio.get_running_loop()
+    gate: "asyncio.Future[int]" = loop.create_future()
+    started = asyncio.Event()
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        started.set()
+        yield await gate
+
+    launched: List[int] = []
+    ag = upstream()
+    feeder: "_Feeder[int, None]" = _Feeder(
+        ag,
+        launched.append,
+        lambda _: None,
+        lambda _: None,
+        lambda: None,
+        room=2,
+    )
+    await started.wait()
+    gate.set_result(1)
+    feeder.stop_threadsafe()
+    await asyncio.sleep(0)
+    assert launched == []
+    assert feeder.done is True
+    assert_only_current_task_is_alive()
+    await ag.aclose()
 
 
 ###########
@@ -575,7 +753,7 @@ def test_async_to_sync_iterator_finalizes_dropped_agens(
     provided_loop = get_loop()
     asyncio.set_event_loop(provided_loop)
     finalised: List[None] = []
-    src = MonitoredIntAsyncIterator(n_yields=10)
+    src = MonitoredIntAsyncIterator(n_fast=concurrency, n_yields=10)
     it = iter(
         stream(src)
         .map(

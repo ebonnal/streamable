@@ -1,52 +1,47 @@
 import asyncio
-import queue
 import sys
 import time
-from collections import Counter
+import weakref
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from pickle import PickleError
 from typing import (
     Any,
-    AsyncIterator,
+    AsyncGenerator,
     Callable,
     Iterable,
     List,
-    Optional,
+    Set,
     Union,
 )
 
 import pytest
 
-from streamable import _aiterators, _iterators, stream
-from tests.tools.error import TestBaseError
+from streamable import stream
+from tests.tools.error import TestBaseError, TestError
 from tests.tools.func import (
     async_identity,
     async_identity_sleep,
     async_inverse_sleep,
     async_randomly_slowed,
     async_square,
+    audit_awaitable,
     identity,
     identity_sleep,
     inverse,
     inverse_sleep,
     randomly_slowed,
     square,
-    throw_func,
 )
+from tests.tools.gc import find_object
 from tests.tools.iter import (
     ITERABLE_TYPES,
     IterableType,
-    aclose_or_close,
-    aidentity_or_identity,
     aiter_or_iter,
     alist_or_list,
     anext_or_next,
-    aqueue_or_queue,
-    asleep_or_sleep,
-    stopiteration_type,
 )
-from tests.tools.loop import TEST_LOOP
-from tests.tools.skip import mark_timing_sensitive
+from tests.tools.loop import assert_only_current_task_is_alive
+from tests.tools.skip import mark_refcounting_dependent, mark_timing_sensitive
 from tests.tools.source import INTEGERS, N, ints
 
 
@@ -63,17 +58,13 @@ def test_map_async_func_with_executor():
     "randomly_slowed_square",
     [randomly_slowed(square), async_randomly_slowed(async_square)],
 )
-@pytest.mark.parametrize(
-    "apply_opt_buffer", [identity, lambda s: s.buffer(sys.maxsize)]
-)
 @pytest.mark.parametrize("itype", ITERABLE_TYPES)
 def test_map_preserves_order(
     concurrency: int,
     itype: IterableType,
     randomly_slowed_square: Callable[..., Any],
-    apply_opt_buffer: Callable[[stream[int]], stream[int]],
 ) -> None:
-    s = apply_opt_buffer(ints).map(randomly_slowed_square, concurrency=concurrency)
+    s = ints.map(randomly_slowed_square, concurrency=concurrency)
     assert alist_or_list(s, itype) == list(map(square, INTEGERS))
 
 
@@ -86,9 +77,6 @@ def test_map_preserves_order(
         (async_identity_sleep, 2),
     ],
 )
-@pytest.mark.parametrize(
-    "apply_opt_buffer", [identity, lambda s: s.buffer(sys.maxsize)]
-)
 @pytest.mark.parametrize("itype", ITERABLE_TYPES)
 def test_map_concurrency_ordering(
     as_completed: bool,
@@ -96,10 +84,9 @@ def test_map_concurrency_ordering(
     identity_sleep: Callable[..., Any],
     order: Callable[[Iterable], Iterable],
     itype: IterableType,
-    apply_opt_buffer: Callable[[stream[float]], stream[float]],
 ) -> None:
     sleeps = [0.01, 1, 0.5]
-    s = apply_opt_buffer(stream(sleeps)).map(
+    s = stream(sleeps).map(
         identity_sleep, concurrency=concurrency, as_completed=as_completed
     )
     assert alist_or_list(s, itype) == list(order(sleeps))
@@ -108,15 +95,11 @@ def test_map_concurrency_ordering(
 @mark_timing_sensitive
 @pytest.mark.parametrize("as_completed", [False, True])
 @pytest.mark.parametrize("concurrency", [1, 2, 3])
-@pytest.mark.parametrize(
-    "apply_opt_buffer", [identity, lambda s: s.buffer(sys.maxsize)]
-)
 @pytest.mark.parametrize("itype", ITERABLE_TYPES)
 def test_map_process_concurrency_partial_iteration(
     as_completed: bool,
     concurrency: int,
     itype: IterableType,
-    apply_opt_buffer: Callable[[stream[int]], stream[int]],
 ) -> None:
     """
     Process-based concurrency should exit properly even if the stream is not exhausted.
@@ -125,7 +108,7 @@ def test_map_process_concurrency_partial_iteration(
     sleeps = list(range(1, 10))
     start = time.perf_counter()
     with ProcessPoolExecutor(max_workers=concurrency) as processes:
-        s = apply_opt_buffer(stream(sleeps)).do(
+        s = stream(sleeps).do(
             time.sleep, concurrency=processes, as_completed=as_completed
         )
         it = aiter_or_iter(s, itype)
@@ -140,13 +123,9 @@ def test_map_process_concurrency_partial_iteration(
 
 
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires Python 3.9+")
-@pytest.mark.parametrize(
-    "apply_opt_buffer", [identity, lambda s: s.buffer(sys.maxsize)]
-)
 @pytest.mark.parametrize("itype", ITERABLE_TYPES)
 def test_process_concurrency_raises_on_unserializable_functions(
     itype: IterableType,
-    apply_opt_buffer: Callable[[stream[int]], stream[int]],
 ) -> None:
     def local_identity(x):
         return x  # pragma: no cover
@@ -154,9 +133,7 @@ def test_process_concurrency_raises_on_unserializable_functions(
     with ProcessPoolExecutor(max_workers=2) as processes:
         for f in [lambda x: x, local_identity]:
             with pytest.raises((AttributeError, PickleError), match="<locals>"):
-                alist_or_list(
-                    apply_opt_buffer(ints).map(f, concurrency=processes), itype
-                )
+                alist_or_list(ints.map(f, concurrency=processes), itype)
 
 
 @pytest.mark.parametrize(
@@ -169,9 +146,6 @@ def test_process_concurrency_raises_on_unserializable_functions(
 )
 @pytest.mark.parametrize("identity_sleep", [identity_sleep, async_identity_sleep])
 @pytest.mark.parametrize("inverse_sleep", [inverse_sleep, async_inverse_sleep])
-@pytest.mark.parametrize(
-    "apply_opt_buffer", [identity, lambda s: s.buffer(sys.maxsize)]
-)
 @pytest.mark.parametrize("itype", ITERABLE_TYPES)
 def test_map_with_errors(
     itype: IterableType,
@@ -180,13 +154,13 @@ def test_map_with_errors(
     expected_results: List[float],
     identity_sleep: Callable[..., Any],
     inverse_sleep: Callable[..., Any],
-    apply_opt_buffer: Callable[[stream[float]], stream[float]],
 ) -> None:
     """Map should be resilient to errors happening upstream or in the transformation function itself."""
     # upstream errors
     concurrency = 2 if concurrent else 1
     s = (
-        apply_opt_buffer(stream([0, 1, 0, 2, 0]).map(inverse))
+        stream([0, 1, 0, 2, 0])
+        .map(inverse)
         .map(identity_sleep, concurrency=concurrency, as_completed=as_completed)
         .catch(ZeroDivisionError, replace=lambda e: float("inf"))
     )
@@ -198,7 +172,7 @@ def test_map_with_errors(
         # adds 1 to the concurrency to get the same behavior as when the error is in the transform function
         concurrency += 1
     s = (
-        apply_opt_buffer(stream([0, 1, 0, 2, 0]))
+        stream([0, 1, 0, 2, 0])
         .map(inverse_sleep, concurrency=concurrency, as_completed=as_completed)
         .catch(ZeroDivisionError, replace=lambda e: float("inf"))
     )
@@ -225,72 +199,281 @@ def test_map_concurrent_buffersize(
     assert next(src) == pulled_elements
 
 
-@pytest.mark.parametrize("itype", ITERABLE_TYPES)
-@pytest.mark.parametrize("as_completed", [False, True])
-def test_map_concurrent_with_upstream_buffer_when_upstream_starves(
-    itype: IterableType, as_completed: bool
-) -> None:
-    qu: Union[asyncio.Queue[Optional[int]], "queue.Queue[Optional[int]]"] = (
-        aqueue_or_queue(itype)
-    )
-    qu.put_nowait(0)
-    src = qu.get if isinstance(qu, asyncio.Queue) else iter(qu.get, None)
-    s = (
-        stream(src)
-        .buffer(2)
-        .map(aidentity_or_identity(itype), concurrency=2, as_completed=as_completed)
-    )
-    it = aiter_or_iter(s, itype)
-    assert anext_or_next(it, itype) == 0
-    qu.put_nowait(1)
-    qu.put_nowait(2)
-    assert {anext_or_next(it, itype), anext_or_next(it, itype)} == {1, 2}
-    if isinstance(it, AsyncIterator):
-        with pytest.raises(asyncio.TimeoutError):
-
-            async def timeout_next() -> None:
-                await asyncio.wait_for(it.__anext__(), timeout=0.1)
-
-            TEST_LOOP.run_until_complete(timeout_next())
-    qu.put_nowait(3)
-    assert anext_or_next(it, itype) == 3
-    qu.put_nowait(None)
-    aclose_or_close(it, itype)
-
-
-@pytest.mark.parametrize("itype", ITERABLE_TYPES)
-@pytest.mark.parametrize("as_completed, collect", [(False, list), (True, Counter)])
-def test_map_concurrent_with_upstream_buffer_exhaustion(
-    itype: IterableType,
-    as_completed: bool,
-    collect: Callable[..., Any],
-) -> None:
-    src = range(10)
-    s = (
-        stream(src)
-        .buffer(2)
-        .map(aidentity_or_identity(itype), concurrency=2, as_completed=as_completed)
-    )
-    it = aiter_or_iter(s, itype)
-    assert collect(alist_or_list(it, itype)) == collect(src)
+SLOW = 0.2
 
 
 @mark_timing_sensitive
-@pytest.mark.parametrize("itype", ITERABLE_TYPES)
-def test_map_concurrent_with_upstream_buffer_after_interrupted_exhaustion(
-    itype: IterableType, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("into", [async_identity, identity])
+async def test_map_async_yields_done_result_while_upstream_is_slow(
+    as_completed: bool,
+    into: Callable[[int], Any],
 ) -> None:
-    puller_type = _aiterators._Puller if itype == "async" else _iterators._Puller
-    # interrupt the `._terminate` on exhaustion, before the STOP_ITERATION is queued
-    s = stream(range(4)).buffer(2).map(aidentity_or_identity(itype), concurrency=2)
-    it = aiter_or_iter(s, itype)
-    monkeypatch.setattr(puller_type, "wait", throw_func(TestBaseError))
-    assert anext_or_next(it, itype) == 0
-    assert anext_or_next(it, itype) == 1
-    asleep_or_sleep(0.01, itype)
-    with pytest.raises(TestBaseError):
-        anext_or_next(it, itype)
-    assert anext_or_next(it, itype) == 2
-    assert anext_or_next(it, itype) == 3
-    with pytest.raises(stopiteration_type(itype)):
-        anext_or_next(it, itype)
+    async def upstream() -> AsyncGenerator[int, None]:
+        yield 0
+        await asyncio.sleep(SLOW)
+        yield 1
+
+    it = (
+        stream(upstream())
+        .map(into, concurrency=2, as_completed=as_completed)
+        .__aiter__()
+    )
+    audit = await audit_awaitable(it.__anext__())
+    assert audit.result == 0
+    assert audit.duration < SLOW / 10
+    assert await it.__anext__() == 1
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+
+@mark_timing_sensitive
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("into", [async_identity, identity])
+async def test_map_async_overlaps_upstream_pull_with_client_work(
+    as_completed: bool,
+    into: Callable[[int], Any],
+) -> None:
+    n = 4
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        for i in range(n):
+            await asyncio.sleep(SLOW)
+            yield i
+
+    start = time.perf_counter()
+    results: List[int] = []
+    async for elem in stream(upstream()).map(
+        into, concurrency=2, as_completed=as_completed
+    ):
+        results.append(elem)
+        await asyncio.sleep(SLOW)
+    elapsed = time.perf_counter() - start
+    assert sorted(results) == list(range(n))
+    assert elapsed < (n + 2) * SLOW
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("into", [async_identity, identity])
+async def test_map_async_uses_single_feeder_task(
+    into: Callable[[int], Any],
+) -> None:
+    concurrency = 2
+    client_task = asyncio.current_task()
+    upstream_tasks: Set["asyncio.Task[Any]"] = set()
+    max_other_tasks = 0
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        nonlocal max_other_tasks
+        for i in range(20):
+            current = asyncio.current_task()
+            assert current is not None
+            upstream_tasks.add(current)
+            other_tasks = {t for t in asyncio.all_tasks() if t is not client_task}
+            max_other_tasks = max(max_other_tasks, len(other_tasks))
+            yield i
+            await asyncio.sleep(0)
+
+    results = [
+        elem async for elem in stream(upstream()).map(into, concurrency=concurrency)
+    ]
+    assert results == list(range(20))
+    assert len(upstream_tasks) == 1
+    assert client_task not in upstream_tasks
+    expected_max = 1 if into is identity else 1 + concurrency + 1
+    assert max_other_tasks <= expected_max
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("into", [async_identity, identity])
+@pytest.mark.parametrize("concurrency", [2, 3])
+async def test_map_async_read_ahead_bound(
+    as_completed: bool,
+    into: Callable[[int], Any],
+    concurrency: int,
+) -> None:
+    pulls = 0
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        nonlocal pulls
+        while True:
+            i = pulls
+            pulls += 1
+            yield i
+
+    ag = upstream()
+    it = (
+        stream(ag)
+        .map(into, concurrency=concurrency, as_completed=as_completed)
+        .__aiter__()
+    )
+    await it.__anext__()
+    await asyncio.sleep(0)
+    assert pulls == concurrency + 1
+    await it.__anext__()
+    await asyncio.sleep(0)
+    assert pulls == concurrency + 2
+    await it.aclose()
+    await ag.aclose()
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_map_async_waiting_costs_no_cpu() -> None:
+    async def upstream() -> AsyncGenerator[int, None]:
+        await asyncio.sleep(SLOW * 3)
+        yield 0
+
+    it = stream(upstream()).map(async_identity, concurrency=2).__aiter__()
+    cpu_before = time.process_time()
+    assert await it.__anext__() == 0
+    cpu_delta = time.process_time() - cpu_before
+    assert cpu_delta < SLOW / 2
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("into", [async_identity, identity])
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("pull_first", [False, True])
+async def test_map_async_dropped_iterator_stops_feeder(
+    into: Callable[[int], Any],
+    as_completed: bool,
+    pull_first: bool,
+) -> None:
+    class InfiniteAsyncIterator:
+        def __init__(self) -> None:
+            self.i = 0
+
+        def __aiter__(self) -> "InfiniteAsyncIterator":
+            return self
+
+        async def __anext__(self) -> int:
+            val = self.i
+            self.i += 1
+            await asyncio.sleep(0)
+            return val
+
+    src = InfiniteAsyncIterator()
+    src_ref = weakref.ref(src)
+    it = stream(src).map(into, concurrency=2, as_completed=as_completed).__aiter__()
+    it_id = id(it)
+    it_type = type(it)
+    del src
+    if pull_first:
+        assert await it.__anext__() == 0
+    del it
+    await asyncio.sleep(SLOW / 5)
+    assert src_ref() is None
+    assert find_object(it_id, it_type) is None
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_map_async_upstream_base_exception_and_single_worker_executor() -> None:
+    # 1. Upstream raising asyncio.CancelledError delivers it, then continues
+    cancel_step = 0
+
+    class CancellingAsyncIterator:
+        def __aiter__(self) -> "CancellingAsyncIterator":
+            return self
+
+        async def __anext__(self) -> int:
+            nonlocal cancel_step
+            current = cancel_step
+            cancel_step += 1
+            if current == 0:
+                return 0
+            if current == 1:
+                raise asyncio.CancelledError()
+            if current == 2:
+                return 1
+            raise StopAsyncIteration
+
+    it = (
+        stream(CancellingAsyncIterator()).map(async_identity, concurrency=2).__aiter__()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await it.__anext__()
+    assert await it.__anext__() == 0
+    assert await it.__anext__() == 1
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+    # 2. ThreadPoolExecutor(1) with upstream raising TestBaseError and TestError
+    step = 0
+
+    class RaisingAsyncIterator:
+        def __aiter__(self) -> "RaisingAsyncIterator":
+            return self
+
+        async def __anext__(self) -> int:
+            nonlocal step
+            current = step
+            step += 1
+            if current == 0:
+                return 0
+            if current == 1:
+                raise TestBaseError()
+            if current == 2:
+                raise TestError()
+            if current in (3, 4):
+                return current - 2
+            raise StopAsyncIteration
+
+    with ThreadPoolExecutor(1) as executor:
+        it2 = (
+            stream(RaisingAsyncIterator())
+            .map(identity, concurrency=executor)
+            .__aiter__()
+        )
+        with pytest.raises(TestBaseError):
+            await it2.__anext__()
+        assert await it2.__anext__() == 0
+        with pytest.raises(TestError):
+            await it2.__anext__()
+        assert await it2.__anext__() == 1
+        assert await it2.__anext__() == 2
+        with pytest.raises(StopAsyncIteration):
+            await it2.__anext__()
+    assert_only_current_task_is_alive()
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+async def test_map_async_dropped_same_tick_as_upstream_resolve_does_not_launch() -> (
+    None
+):
+    gate: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
+    waiting = asyncio.Event()
+    launched: List[int] = []
+
+    async def gated_upstream() -> AsyncGenerator[int, None]:
+        yield 0
+        waiting.set()
+        yield await gate
+
+    async def record(x: int) -> int:
+        launched.append(x)
+        return x
+
+    ag = gated_upstream()
+    it = stream(ag).map(record, concurrency=2).__aiter__()
+    assert await it.__anext__() == 0
+    await waiting.wait()
+    gate.set_result(1)
+    del it
+    await asyncio.sleep(0)
+    assert launched == [0]
+    await ag.aclose()
+    assert_only_current_task_is_alive()

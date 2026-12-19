@@ -90,7 +90,6 @@ class _Puller(Generic[T]):
     __slots__ = (
         "upstream",
         "elems",
-        "event",
         "_semaphore",
         "_pulling_thread",
         "_stopped",
@@ -103,7 +102,6 @@ class _Puller(Generic[T]):
     ) -> None:
         self.upstream = upstream
         self.elems: "queue.Queue[Union[T, ExceptionContainer]]" = queue.Queue()
-        self.event = Event()
         self._semaphore = Semaphore(ahead_pulls)
         self._stopped: bool = False
         self._pulling_thread = Thread(target=self._pulling, daemon=True)
@@ -126,15 +124,12 @@ class _Puller(Generic[T]):
         while not self._stopped:
             try:
                 self.elems.put_nowait(self.upstream.__next__())
-                self.event.set()
             except StopIteration:
                 self.elems.put_nowait(STOP_ITERATION)
-                self.event.set()
                 break
             except BaseException as e:
                 if not self._stopped:
                     self.elems.put_nowait(ExceptionContainer(e))
-                    self.event.set()
             self._ask_to_pull()
 
     def stop(self) -> None:
@@ -205,9 +200,6 @@ class BufferIterator(_PullerBasedIterator[T, T]):
         up_to: int,
     ) -> None:
         super().__init__(upstream, up_to)
-
-    def next_is_ready(self) -> bool:
-        return self._stopped or self.lazy_puller.elems.qsize() > 0
 
     def __next__(self) -> T:
         if self._stopped:
@@ -972,11 +964,7 @@ class ConcurrentMapIterator(_ConcurrentIterator[T, U]):
     def _lazy_future_results(self) -> FutureResults[U]:
         if self._future_results is None:
             self._future_results = (
-                FDFOFutureResults if self.as_completed else FIFOFutureResults
-            )(
-                self.upstream.lazy_puller.event
-                if isinstance(self.upstream, BufferIterator)
-                else None
+                FDFOFutureResults() if self.as_completed else FIFOFutureResults()
             )
         return self._future_results
 
@@ -989,27 +977,11 @@ class ConcurrentMapIterator(_ConcurrentIterator[T, U]):
             return FailedFuture(e)
         return self._lazy_executor.submit(self.into, elem)
 
-    def _upstream_buffer_or_result_ready(self) -> bool:
-        return (
-            self._upstream_buffer_ready() or self._lazy_future_results.next_is_ready()
-        )
-
-    def _upstream_buffer_ready(self) -> bool:
-        return cast(BufferIterator, self.upstream).next_is_ready()
-
     def __next__(self) -> U:
         if self._stopped:
             raise StopIteration
         future_results = self._lazy_future_results
         while len(future_results) < self.concurrency + 1:
-            if future_results.event is not None:
-                while True:
-                    future_results.event.clear()
-                    if self._upstream_buffer_or_result_ready():
-                        break
-                    future_results.event.wait()
-                if not self._upstream_buffer_ready():
-                    break
             future = self._next_future()
             if future is None:
                 # no more tasks to queue

@@ -36,7 +36,7 @@ from tests.tools.iter import (
     alist_or_list,
     anext_or_next,
 )
-from tests.tools.loop import TEST_LOOP
+from tests.tools.loop import TEST_LOOP, assert_only_current_task_is_alive
 from tests.tools.monitor import CloseFailingMonitoredIntAsyncIterable
 from tests.tools.skip import mark_refcounting_dependent, mark_timing_sensitive
 
@@ -301,3 +301,92 @@ def test_ref_cycles_sync_iteration_over_async_with_queued_error() -> None:
     del it
     # the queued error has been deallocated (ref count)
     assert not any(isinstance(obj, TestError) for obj in gc.get_objects())
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+async def test_ref_cycles_async_concurrent_map_dropped_mid_pull_with_queued_error(
+    as_completed: bool,
+) -> None:
+    gc.collect()
+    step = 0
+    error_gate = asyncio.Event()
+    pulling_two = asyncio.Event()
+
+    class RaisingThenSlowAsyncIterator:
+        def __aiter__(self) -> "RaisingThenSlowAsyncIterator":
+            return self
+
+        async def __anext__(self) -> int:
+            nonlocal step
+            current = step
+            step += 1
+            if current == 0:
+                return 1
+            if current == 1:
+                await error_gate.wait()
+                raise TestError()
+            pulling_two.set()
+            await asyncio.sleep(SLOW_IDENTITY_DURATION)
+            return 2
+
+    it = (
+        stream(RaisingThenSlowAsyncIterator())
+        .map(async_identity, concurrency=2, as_completed=as_completed)
+        .__aiter__()
+    )
+    assert await it.__anext__() == 1
+    # release the queued TestError and wait until the pull for `2` is in flight
+    error_gate.set()
+    await pulling_two.wait()
+    del it
+    await asyncio.sleep(SLOW_IDENTITY_DURATION)
+    assert not any(isinstance(obj, TestError) for obj in gc.get_objects())
+    assert gc.collect() == 0
+    assert_only_current_task_is_alive()
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+async def test_ref_cycles_async_concurrent_flatten_dropped_mid_pull_with_queued_error(
+    as_completed: bool,
+) -> None:
+    gc.collect()
+    step = 0
+    error_gate = asyncio.Event()
+    pulling_two = asyncio.Event()
+
+    class RaisingThenSlowAsyncIterator:
+        def __aiter__(self) -> "RaisingThenSlowAsyncIterator":
+            return self
+
+        async def __anext__(self) -> List[int]:
+            nonlocal step
+            current = step
+            step += 1
+            if current == 0:
+                return [1]
+            if current == 1:
+                await error_gate.wait()
+                raise TestError()
+            pulling_two.set()
+            await asyncio.sleep(SLOW_IDENTITY_DURATION)
+            return [2]
+
+    it = (
+        stream(RaisingThenSlowAsyncIterator())
+        .flatten(concurrency=3, as_completed=as_completed)
+        .__aiter__()
+    )
+    assert await it.__anext__() == 1
+    # release the queued TestError and wait until the pull for `[2]` is in flight
+    error_gate.set()
+    await pulling_two.wait()
+    await asyncio.sleep(0)
+    del it
+    await asyncio.sleep(SLOW_IDENTITY_DURATION)
+    assert not any(isinstance(obj, TestError) for obj in gc.get_objects())
+    assert gc.collect() == 0
+    assert_only_current_task_is_alive()

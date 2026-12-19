@@ -1,13 +1,16 @@
 import asyncio
 import time
+import weakref
 from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import (
     AbstractSet,
     Any,
+    AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
     Callable,
+    Generator,
     ItemsView,
     Iterable,
     Iterator,
@@ -18,6 +21,7 @@ from typing import (
     MutableSequence,
     MutableSet,
     Sequence,
+    Set,
     Tuple,
     Union,
     ValuesView,
@@ -27,11 +31,13 @@ from typing import (
 import pytest
 
 from streamable import stream
-from tests.tools.error import TestError, collecting_unretrievables
+from tests.tools.error import TestBaseError, TestError, collecting_unretrievables
 from tests.tools.func import (
     async_identity,
+    audit_awaitable,
     identity,
 )
+from tests.tools.gc import find_object
 from tests.tools.iter import (
     ITERABLE_TYPES,
     IterableType,
@@ -44,6 +50,8 @@ from tests.tools.iter import (
     stopiteration_type,
     to_aiter,
 )
+from tests.tools.loop import assert_only_current_task_is_alive, max_event_loop_stall
+from tests.tools.skip import mark_refcounting_dependent, mark_timing_sensitive
 
 
 def test_flatten_typing() -> None:
@@ -359,3 +367,393 @@ async def test_flatten_close_leaves_no_unretrieved_errors(
         del it
         # there will be no "exception was never retrieved" warning
         assert not unretrieved_errors
+
+
+SLOW = 0.2
+
+
+@mark_timing_sensitive
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+async def test_flatten_async_yields_ready_elem_while_upstream_is_slow(
+    as_completed: bool,
+    to_inner: Callable[[List[int]], Any],
+) -> None:
+    async def upstream() -> AsyncGenerator[Any, None]:
+        yield to_inner([0, 1])
+        await asyncio.sleep(SLOW)
+        yield to_inner([2])
+
+    it = (
+        stream(upstream()).flatten(concurrency=2, as_completed=as_completed).__aiter__()
+    )
+    first = await audit_awaitable(it.__anext__())
+    assert first.result == 0
+    assert first.duration < SLOW / 10
+    second = await audit_awaitable(it.__anext__())
+    assert second.result == 1
+    assert second.duration < SLOW / 10
+    assert await it.__anext__() == 2
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+
+@mark_timing_sensitive
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+async def test_flatten_async_overlaps_upstream_pull_with_client_work(
+    as_completed: bool,
+    to_inner: Callable[[List[int]], Any],
+) -> None:
+    n = 4
+
+    async def upstream() -> AsyncGenerator[Any, None]:
+        for i in range(n):
+            await asyncio.sleep(SLOW)
+            yield to_inner([i])
+
+    start = time.perf_counter()
+    results: List[int] = []
+    async for elem in stream(upstream()).flatten(
+        concurrency=2, as_completed=as_completed
+    ):
+        results.append(elem)
+        await asyncio.sleep(SLOW)
+    elapsed = time.perf_counter() - start
+    assert sorted(results) == list(range(n))
+    assert elapsed < (n + 2) * SLOW
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+async def test_flatten_async_uses_single_feeder_task(
+    to_inner: Callable[[List[int]], Any],
+) -> None:
+    concurrency = 2
+    client_task = asyncio.current_task()
+    upstream_tasks: Set["asyncio.Task[Any]"] = set()
+    max_other_tasks = 0
+
+    async def upstream() -> AsyncGenerator[Any, None]:
+        nonlocal max_other_tasks
+        for i in range(10):
+            current = asyncio.current_task()
+            assert current is not None
+            upstream_tasks.add(current)
+            other_tasks = {t for t in asyncio.all_tasks() if t is not client_task}
+            max_other_tasks = max(max_other_tasks, len(other_tasks))
+            yield to_inner([i])
+            await asyncio.sleep(0)
+
+    results = [
+        elem async for elem in stream(upstream()).flatten(concurrency=concurrency)
+    ]
+    assert results == list(range(10))
+    assert len(upstream_tasks) == 1
+    assert client_task not in upstream_tasks
+    expected_max = 1 if to_inner is identity else 1 + concurrency
+    assert max_other_tasks <= expected_max
+    assert_only_current_task_is_alive()
+
+
+def _make_sync_gen(value: int) -> Generator[int, None, None]:
+    yield value
+
+
+async def _make_async_gen(value: int) -> AsyncGenerator[int, None]:
+    yield value
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+@pytest.mark.parametrize("concurrency", [2, 3])
+async def test_flatten_async_read_ahead_bound(
+    as_completed: bool,
+    to_inner: Callable[[List[int]], Any],
+    concurrency: int,
+) -> None:
+    total = concurrency + 3
+    opened = 0
+    inner_refs: List["weakref.ReferenceType[Any]"] = []
+    make_inner: Callable[[int], Any] = (
+        _make_sync_gen if to_inner is identity else _make_async_gen
+    )
+
+    def open_inner(i: int) -> Any:
+        nonlocal opened
+        opened += 1
+        gen = make_inner(i)
+        inner_refs.append(weakref.ref(gen))
+        return gen
+
+    async def upstream() -> AsyncGenerator[Any, None]:
+        for i in range(total):
+            yield open_inner(i)
+
+    ag = upstream()
+    it = (
+        stream(ag)
+        .flatten(concurrency=concurrency, as_completed=as_completed)
+        .__aiter__()
+    )
+    results: List[int] = []
+    for step in range(total):
+        results.append(await it.__anext__())
+        alive = sum(ref() is not None for ref in inner_refs)
+        exhausted = sum(ref() is None for ref in inner_refs)
+        assert alive <= concurrency
+        assert opened == min(total, concurrency + exhausted)
+        if not as_completed and step < concurrency:
+            assert opened == concurrency
+    assert sorted(results) == list(range(total))
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    await ag.aclose()
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_flatten_async_waiting_costs_no_cpu() -> None:
+    async def upstream() -> AsyncGenerator[List[int], None]:
+        await asyncio.sleep(SLOW * 3)
+        yield [0]
+
+    it = stream(upstream()).flatten(concurrency=2).__aiter__()
+    cpu_before = time.process_time()
+    assert await it.__anext__() == 0
+    cpu_delta = time.process_time() - cpu_before
+    assert cpu_delta < SLOW / 2
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+
+def _make_multi_sync_gen() -> Generator[int, None, None]:
+    yield 0
+    yield 1
+    yield 2
+
+
+async def _make_multi_async_gen() -> AsyncGenerator[int, None]:
+    yield 0
+    yield 1
+    yield 2
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_completed", [False, True])
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+@pytest.mark.parametrize("pull_first", [False, True])
+async def test_flatten_async_dropped_iterator_stops_feeder_and_releases_inners(
+    as_completed: bool,
+    to_inner: Callable[[List[int]], Any],
+    pull_first: bool,
+) -> None:
+    inner_refs: List["weakref.ReferenceType[Any]"] = []
+    make_inner: Callable[[], Any] = (
+        _make_multi_sync_gen if to_inner is identity else _make_multi_async_gen
+    )
+
+    class InnerProducingAsyncIterator:
+        def __aiter__(self) -> "InnerProducingAsyncIterator":
+            return self
+
+        async def __anext__(self) -> Any:
+            gen = make_inner()
+            inner_refs.append(weakref.ref(gen))
+            return gen
+
+    src = InnerProducingAsyncIterator()
+    src_ref = weakref.ref(src)
+    it = stream(src).flatten(concurrency=2, as_completed=as_completed).__aiter__()
+    it_id = id(it)
+    it_type = type(it)
+    del src
+    if pull_first:
+        assert await it.__anext__() == 0
+        # let any background worker finish so only the deque references the inner iterators
+        await asyncio.sleep(0.05)
+        assert any(ref() is not None for ref in inner_refs)
+    del it
+    # inner iterators must be released immediately on drop, before the feeder finishes cancelling
+    assert all(ref() is None for ref in inner_refs)
+    await asyncio.sleep(SLOW / 5)
+    assert src_ref() is None
+    assert find_object(it_id, it_type) is None
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_flatten_async_upstream_error_and_base_exception_slot_accounting() -> (
+    None
+):
+    # 1. Upstream Exceptions (TestError, TypeError) free slots lazily at the next __anext__()
+    exc_pulls = 0
+
+    class ExcUpstreamAsyncIterator:
+        def __aiter__(self) -> "ExcUpstreamAsyncIterator":
+            return self
+
+        async def __anext__(self) -> Any:
+            nonlocal exc_pulls
+            current = exc_pulls
+            exc_pulls += 1
+            if current == 0:
+                raise TestError()
+            if current == 1:
+                return [0]
+            if current == 2:
+                return 0
+            if current == 3:
+                return [1]
+            raise StopAsyncIteration
+
+    it = stream(ExcUpstreamAsyncIterator()).flatten(concurrency=2).__aiter__()
+    with pytest.raises(TestError):
+        await it.__anext__()
+    await asyncio.sleep(0)
+    assert exc_pulls == 2
+    assert await it.__anext__() == 0
+    assert exc_pulls == 3
+    with pytest.raises(TypeError, match="flatten expects iterables but got: 0"):
+        await it.__anext__()
+    await asyncio.sleep(0)
+    assert exc_pulls == 3
+    assert await it.__anext__() == 1
+    with pytest.raises(StopAsyncIteration):
+        await it.__anext__()
+    assert_only_current_task_is_alive()
+
+    # 2. Bug 1: Upstream synchronously raising TestBaseError does not hang/spin, stays bounded,
+    #    and leaks no slots (tested with concurrency=2 and ThreadPoolExecutor(1)).
+    for concurrency_arg, max_room, base_errors, offset in (
+        (2, 2, 3, 10),
+        (ThreadPoolExecutor(1), 1, 2, 20),
+    ):
+        base_pulls = 0
+
+        class BaseErrorUpstreamAsyncIterator:
+            def __aiter__(self) -> "BaseErrorUpstreamAsyncIterator":
+                return self
+
+            async def __anext__(self) -> Any:
+                nonlocal base_pulls
+                current = base_pulls
+                base_pulls += 1
+                if current < base_errors:
+                    raise TestBaseError()
+                if current == base_errors:
+                    return [offset]
+                if current == base_errors + 1:
+                    return [offset + 1]
+                raise StopAsyncIteration
+
+        try:
+            it_base = (
+                stream(BaseErrorUpstreamAsyncIterator())
+                .flatten(concurrency=concurrency_arg)
+                .__aiter__()
+            )
+
+            async def pull_base_error() -> None:
+                with pytest.raises(TestBaseError):
+                    await it_base.__anext__()
+
+            stall = await max_event_loop_stall(
+                asyncio.wait_for(pull_base_error(), timeout=1.0)
+            )
+            assert stall < SLOW
+            assert base_pulls <= max_room
+            for _ in range(base_errors - 1):
+                with pytest.raises(TestBaseError):
+                    await asyncio.wait_for(it_base.__anext__(), timeout=1.0)
+            assert await asyncio.wait_for(it_base.__anext__(), timeout=1.0) == offset
+            assert (
+                await asyncio.wait_for(it_base.__anext__(), timeout=1.0) == offset + 1
+            )
+            with pytest.raises(StopAsyncIteration):
+                await it_base.__anext__()
+        finally:
+            if isinstance(concurrency_arg, ThreadPoolExecutor):
+                concurrency_arg.shutdown(wait=True)
+    assert_only_current_task_is_alive()
+
+    # 3. Upstream raising asyncio.CancelledError delivers it, then continues
+    cancel_step = 0
+
+    class CancellingUpstreamAsyncIterator:
+        def __aiter__(self) -> "CancellingUpstreamAsyncIterator":
+            return self
+
+        async def __anext__(self) -> Any:
+            nonlocal cancel_step
+            current = cancel_step
+            cancel_step += 1
+            if current == 0:
+                return [0]
+            if current == 1:
+                raise asyncio.CancelledError()
+            if current == 2:
+                return [1]
+            raise StopAsyncIteration
+
+    it_cancel = (
+        stream(CancellingUpstreamAsyncIterator()).flatten(concurrency=2).__aiter__()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await it_cancel.__anext__()
+    assert await it_cancel.__anext__() == 0
+    assert await it_cancel.__anext__() == 1
+    with pytest.raises(StopAsyncIteration):
+        await it_cancel.__anext__()
+    assert_only_current_task_is_alive()
+
+
+@mark_refcounting_dependent
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_inner", [identity, to_aiter])
+async def test_flatten_async_drop_same_tick_as_upstream_resolve(
+    to_inner: Callable[[List[int]], Any],
+) -> None:
+    gate: "asyncio.Future[Any]" = asyncio.get_running_loop().create_future()
+    waiting = asyncio.Event()
+    iterated = False
+
+    class TrackingSyncIterable:
+        def __iter__(self) -> Iterator[int]:
+            nonlocal iterated
+            iterated = True
+            return iter([1])
+
+    class TrackingAsyncIterable:
+        def __aiter__(self) -> AsyncIterator[int]:
+            nonlocal iterated
+            iterated = True
+            return to_aiter([1])
+
+    tracking: Any = (
+        TrackingSyncIterable() if to_inner is identity else TrackingAsyncIterable()
+    )
+
+    async def gated_upstream() -> AsyncGenerator[Any, None]:
+        yield to_inner([0])
+        waiting.set()
+        yield await gate
+
+    ag = gated_upstream()
+    it = stream(ag).flatten(concurrency=2).__aiter__()
+    assert await it.__anext__() == 0
+    await waiting.wait()
+    gate.set_result(tracking)
+    del it
+    await asyncio.sleep(0)
+    assert not iterated
+    await ag.aclose()
+    assert_only_current_task_is_alive()
