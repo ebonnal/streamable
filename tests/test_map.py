@@ -202,6 +202,7 @@ def test_map_concurrent_buffersize(
 SLOW = 0.2
 
 
+@mark_timing_sensitive
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_completed", [False, True])
 @pytest.mark.parametrize("into", [async_identity, identity])
