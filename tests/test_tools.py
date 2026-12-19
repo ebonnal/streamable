@@ -160,6 +160,33 @@ async def test_cancel_threadsafe_reads_done_futures_errors() -> None:
     assert not failed._log_traceback
 
 
+@pytest.mark.asyncio
+async def test_ensure_done_first_completed_closes_pending_signal_async() -> None:
+    loop = asyncio.get_running_loop()
+
+    done_fut: "asyncio.Future[int]" = loop.create_future()
+    done_fut.set_result(1)
+    pending_thread_fut: "Future[int]" = Future()
+    assert (
+        await _afuture.ensure_done(
+            [done_fut, pending_thread_fut],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        is False
+    )
+
+    soon_fut: "asyncio.Future[int]" = loop.create_future()
+    loop.call_soon(soon_fut.set_result, 2)
+    assert (
+        await _afuture.ensure_done(
+            [soon_fut, pending_thread_fut],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        is False
+    )
+    assert pending_thread_fut._done_callbacks == []  # type: ignore
+
+
 def test_map_fdfo_late_arriving_done_future_is_dropped() -> None:
     future_results: _future.FDFOFutureResults[int] = _future.FDFOFutureResults()
     future: "Future[int]" = Future()
@@ -726,7 +753,7 @@ def test_async_to_sync_iterator_finalizes_dropped_agens(
     provided_loop = get_loop()
     asyncio.set_event_loop(provided_loop)
     finalised: List[None] = []
-    src = MonitoredIntAsyncIterator(n_yields=10)
+    src = MonitoredIntAsyncIterator(n_fast=concurrency, n_yields=10)
     it = iter(
         stream(src)
         .map(
