@@ -182,6 +182,100 @@ async def test_map_fdfo_late_arriving_done_future_is_dropped_async() -> None:
     assert future_results._done_futures.empty()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_next_is_ready_and_wait_change_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    loop = asyncio.get_running_loop()
+    future_results = future_results_cls()
+    assert future_results.next_is_ready() is False
+
+    f1: "asyncio.Future[int]" = loop.create_future()
+    f2: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f1)
+    future_results.add(f2)
+    f2.set_result(2)
+    await asyncio.sleep(0)
+    assert future_results.next_is_ready() is (
+        future_results_cls is _afuture.FDFOFutureResults
+    )
+
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    future_results.notify()
+    await waiter
+
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    f1.set_result(1)
+    await waiter
+    assert future_results.next_is_ready() is True
+
+    thread_future: "Future[int]" = Future()
+    future_results.add(thread_future)
+    waiter = asyncio.create_task(future_results.wait_change())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    run_in_thread(thread_future.set_result, 3)
+    await waiter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_add_post_clear_cancels_future_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    future_results = future_results_cls()
+    future: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
+    future_results.clear()
+    future_results.add(future)
+    assert future.cancelled() is True
+    assert len(future_results) == 0
+    assert future_results.next_is_ready() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "future_results_cls",
+    (_afuture.FIFOFutureResults, _afuture.FDFOFutureResults),
+)
+async def test_future_results_anext_cancel_gather_clear_async(
+    future_results_cls: "Type[_afuture.FutureResults[int]]",
+) -> None:
+    loop = asyncio.get_running_loop()
+    future_results = future_results_cls()
+    f1: "asyncio.Future[int]" = loop.create_future()
+    f2: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f1)
+    future_results.add(f2)
+    f1.set_result(1)
+    f2.set_result(2)
+    await asyncio.sleep(0)
+    assert await future_results.__anext__() == 1
+    assert len(future_results) == 1
+
+    f3: "asyncio.Future[int]" = loop.create_future()
+    f4: "asyncio.Future[int]" = loop.create_future()
+    future_results.add(f3)
+    future_results.add(f4)
+    future_results.cancel()
+    future_results.cancel_threadsafe()
+    await future_results.gather()
+    assert f3.cancelled() and f4.cancelled()
+    future_results.clear()
+    assert len(future_results) == 0
+    assert future_results.next_is_ready() is False
+
+
 ###########
 # logging #
 ###########
