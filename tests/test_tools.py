@@ -20,6 +20,7 @@ from typing import (
 import pytest
 
 from streamable import star, stream
+from streamable._aiterators import _Feeder
 from streamable._tools import _afuture, _future
 from streamable._tools._async import is_async_callable, safe_get_event_loop
 from streamable._tools._func import sidify, suppressing
@@ -28,7 +29,7 @@ from streamable._tools._logging import logfmt_str_escape, setup_logger
 from tests.tools.error import TestError, collecting_unraisables
 from tests.tools.func import async_identity, identity, run_in_thread, throw
 from tests.tools.iter import to_aiter
-from tests.tools.loop import advance_cycles
+from tests.tools.loop import advance_cycles, assert_only_current_task_is_alive
 from tests.tools.monitor import (
     CloseFailingMonitoredIntAsyncIterable,
     MonitoredIntAsyncIterable,
@@ -274,6 +275,62 @@ async def test_future_results_anext_cancel_gather_clear_async(
     future_results.clear()
     assert len(future_results) == 0
     assert future_results.next_is_ready() is False
+
+
+@pytest.mark.asyncio
+async def test_feeder_stop_before_pull_does_not_pull_upstream() -> None:
+    pulls = 0
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        nonlocal pulls
+        pulls += 1
+        yield 0
+
+    launched: List[int] = []
+    feeder: "_Feeder[int, None]" = _Feeder(
+        upstream(),
+        launched.append,
+        lambda _: None,
+        lambda _: None,
+        lambda: None,
+        room=2,
+    )
+    feeder.stop_threadsafe()
+    await asyncio.sleep(0)
+    assert pulls == 0
+    assert launched == []
+    assert feeder.done is True
+    assert_only_current_task_is_alive()
+
+
+@pytest.mark.asyncio
+async def test_feeder_stop_same_tick_as_upstream_resolve_does_not_launch() -> None:
+    loop = asyncio.get_running_loop()
+    gate: "asyncio.Future[int]" = loop.create_future()
+    started = asyncio.Event()
+
+    async def upstream() -> AsyncGenerator[int, None]:
+        started.set()
+        yield await gate
+
+    launched: List[int] = []
+    ag = upstream()
+    feeder: "_Feeder[int, None]" = _Feeder(
+        ag,
+        launched.append,
+        lambda _: None,
+        lambda _: None,
+        lambda: None,
+        room=2,
+    )
+    await started.wait()
+    gate.set_result(1)
+    feeder.stop_threadsafe()
+    await asyncio.sleep(0)
+    assert launched == []
+    assert feeder.done is True
+    assert_only_current_task_is_alive()
+    await ag.aclose()
 
 
 ###########
