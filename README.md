@@ -1,18 +1,21 @@
-> **`streamable` is human-implemented**, AI is used for bug-hunting and mechanical edits only.
+> `streamable` is human-implemented since 2023; AI is used for reviews, bug-hunting and mechanical edits.
 
-# ༄ `streamable`
+# ༄`streamable`
+
+[![PyPI downloads](https://img.shields.io/pypi/dm/streamable)](https://pypistats.org/packages/streamable)
+[![branch coverage](https://img.shields.io/codecov/c/github/ebonnal/streamable?label=branch%20coverage)](https://codecov.io/gh/ebonnal/streamable)
+[![readthedocs](https://app.readthedocs.org/projects/streamable/badge/?version=latest&style=social)](https://streamable.readthedocs.io/)
 
 ## sync/async concurrent iterable streams
 
 `stream[T]` wraps any `Iterable[T]` or `AsyncIterable[T]` with a lazy fluent interface covering concurrency, batching, buffering, rate limiting, progress observation, and error handling.
 
+## 1. install
+
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/release/python-3820/)
 [![PyPI version](https://img.shields.io/pypi/v/streamable.svg)](https://pypi.org/project/streamable/)
 [![Anaconda-Server Badge](https://anaconda.org/conda-forge/streamable/badges/version.svg)](https://anaconda.org/conda-forge/streamable)
-[![branch coverage](https://img.shields.io/codecov/c/github/ebonnal/streamable?label=branch%20coverage)](https://codecov.io/gh/ebonnal/streamable)
-[![readthedocs](https://app.readthedocs.org/projects/streamable/badge/?version=latest&style=social)](https://streamable.readthedocs.io/)
 
-## 1. install
 
 ```
 pip install streamable==2.1.0
