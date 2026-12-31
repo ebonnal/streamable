@@ -37,6 +37,7 @@ from streamable._tools._async import (
     anext,
     semaphored,
 )
+from streamable._tools._context import submit_with_context
 from streamable._tools._error import ExceptionContainer
 from streamable._tools._iter import (
     ClosableAsyncIterator,
@@ -1090,7 +1091,7 @@ class ExecutorConcurrentMapAsyncIterator(_ConcurrentMapAsyncIterator[T, U]):
         super().__init__(upstream, concurrency, as_completed)
 
     def _launch_task(self, elem: T) -> "futures.Future[U]":
-        return self._lazy_executor.submit(self.into, elem)
+        return submit_with_context(self._lazy_executor, self.into, elem)
 
 
 class ConcurrentFlattenAsyncIterator(
@@ -1121,7 +1122,7 @@ class ConcurrentFlattenAsyncIterator(
     ) -> "Union[asyncio.Future[T], futures.Future[T]]":
         if isinstance(iterator, GuardedAsyncIterator):
             return asyncio.create_task(anext(iterator, STOP_ITERATION))
-        return self._lazy_executor.submit(next, iterator, STOP_ITERATION)
+        return submit_with_context(self._lazy_executor, next, iterator, STOP_ITERATION)
 
     async def _launch_task_from_next_iter(
         self,
@@ -1196,7 +1197,7 @@ class ConcurrentFlattenAsyncIterator(
                     iterator.close()
                 else:
                     await asyncio.wrap_future(
-                        self._lazy_executor.submit(iterator.close)
+                        submit_with_context(self._lazy_executor, iterator.close)
                     )
         self._iterators_and_futures.clear()
         self._safe_shutdown_executor()
