@@ -1,12 +1,10 @@
-> `streamable` is human-implemented since 2023; AI is used for reviews, bug-hunting and mechanical edits.
-
 # ༄`streamable`
 
 [![PyPI downloads](https://img.shields.io/pypi/dm/streamable)](https://pypistats.org/packages/streamable)
 [![branch coverage](https://img.shields.io/codecov/c/github/ebonnal/streamable?label=branch%20coverage)](https://codecov.io/gh/ebonnal/streamable)
 [![readthedocs](https://app.readthedocs.org/projects/streamable/badge/?version=latest&style=social)](https://streamable.readthedocs.io/)
 
-## sync/async concurrent iterable streams
+### <blockquote>sync/async concurrent iterable streams</blockquote>
 
 `stream[T]` wraps any `Iterable[T]` or `AsyncIterable[T]` with a lazy fluent interface covering concurrency, batching, buffering, rate limiting, progress observation, and error handling.
 
@@ -668,3 +666,6 @@ Check [recipes](https://streamable.readthedocs.io/en/latest/recipes.html) for us
 - reddit: [v1.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1fp38jd/streamable_streamlike_manipulation_of_iterables/)
 - reddit: [v2.0.0 announcement on r/Python](https://www.reddit.com/r/Python/comments/1rju5kh/streamable_syncasync_iterable_streams_for_python/)
 - blog: [༄ streamable: if Python's stdlib got sync/async concurrent iterable streams](https://dev.to/ebonnal/streamable-if-pythons-stdlib-got-syncasync-concurrent-iterable-streams-15ol)
+
+> `streamable` is human-implemented since 2023; AI is used for reviews, bug-hunting and mechanical edits.
+
